@@ -26,10 +26,14 @@ Convention (same file layout as the rest of this toolkit):
     Sheet "Sheet1" : column A = date, column B = the asset's total-return index
 
 Usage:
-    python indicator_screen.py Indicator.xlsx
-    python indicator_screen.py Indicator.xlsx --horizons 1,5,10,21,63
-    python indicator_screen.py Indicator.xlsx --indicators VIXCLS,DGS2 --buckets 10
-    python indicator_screen.py Indicator.xlsx --include-diff
+    Edit INPUT_FILE near the top of this script to point at the Excel file you want to
+    test, then just run:
+        python indicator_screen.py
+    A path typed on the command line overrides INPUT_FILE for a one-off run, and the
+    other flags below still work either way:
+        python indicator_screen.py Indicator.xlsx --horizons 1,5,10,21,63
+        python indicator_screen.py Indicator.xlsx --indicators VIXCLS,DGS2 --buckets 10
+        python indicator_screen.py Indicator.xlsx --include-diff
 
 Each indicator's real update cadence is auto-detected (daily/weekly/monthly/quarterly)
 by measuring how often its value actually changes, not by row count -- a monthly series
@@ -62,6 +66,14 @@ one data file, nothing else to cross-reference:
                                    test_type column ("predictability" / "regime") --
                                    filter on that column to pull either one back out
 """
+
+# ======================================================================================
+# EDIT THIS before running -- point it at the Excel file you want to test. No need to
+# touch anything below; --sheet/--indicators/--horizons/etc. (see Usage above) can still
+# be passed on the command line if you want to override the defaults for a one-off run.
+# ======================================================================================
+INPUT_FILE = "Indicator.xlsx"
+# ======================================================================================
 
 import argparse
 import warnings
@@ -237,7 +249,9 @@ def assign_buckets(series, n_buckets):
 def main():
     p = argparse.ArgumentParser(
         description="Combined predictability + regime-conditional-return screen for every indicator in 'Daily' vs. the asset in 'Sheet1'")
-    p.add_argument("input", help="Excel file with a 'Daily' sheet (indicators) and a 'Sheet1' sheet (asset total-return index)")
+    p.add_argument("input", nargs="?", default=INPUT_FILE,
+                    help="Excel file with a 'Daily' sheet (indicators) and a 'Sheet1' sheet (asset total-return index). "
+                         "Defaults to INPUT_FILE set at the top of this script, so you can just edit that and run with no arguments.")
     p.add_argument("--sheet", default=None, help="Indicator sheet name (default: auto-detect 'Daily')")
     p.add_argument("--indicators", default=None, help="Comma-separated subset of indicator columns to test (default: all in the sheet)")
     p.add_argument("--price-file", default=None, help="Excel file with the asset's total-return index (default: same as --input)")
