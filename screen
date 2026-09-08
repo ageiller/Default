@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""
+indicator_screen.py
+
+Combined indicator-screening tool -- merges what used to be two separate scripts
+(predictability_screen.py + regime_returns.py) into one run, one report:
+
+  1. PREDICTABILITY: for every indicator column in the "Daily" sheet, tests whether
+     it predicts the asset's forward return (in "Sheet1") across several horizons --
+     Pearson/Spearman correlation, a HAC (Newey-West) t-stat/p-value, quintile spread,
+     hit rate. Fast triage: "which indicators, over which horizon, look worth digging
+     into."
+
+  2. REGIME: buckets each indicator's history into percentile regimes against its own
+     history (quintiles or deciles -- "running hot" = top bucket) and shows what the
+     asset actually did in each regime, both as FORWARD return (predictive: what tends
+     to happen next) and TRAILING return (descriptive: what was already happening while
+     the indicator sat there), against an unconditional "All" baseline.
+
+Both analyses run on the same loaded data in one pass, so results line up indicator by
+indicator, horizon by horizon.
+
+Convention (same file layout as the rest of this toolkit):
+    Sheet "Daily"  : column A = date, columns B.. = indicators to test (any number,
+                     any names -- this is what makes it reusable across examples)
+    Sheet "Sheet1" : column A = date, column B = the asset's total-return index
+
+Usage:
+    python indicator_screen.py Indicator.xlsx
+    python indicator_screen.py Indicator.xlsx --horizons 1,5,10,21,63
+    python indicator_screen.py Indicator.xlsx --indicators VIXCLS,DGS2 --buckets 10
+    python indicator_screen.py Indicator.xlsx --include-diff
+
+Each indicator's real update cadence is auto-detected (daily/weekly/monthly/quarterly)
+by measuring how often its value actually changes, not by row count -- a monthly series
+FRED steps into a daily grid is detected as monthly. This widens the HAC lag to
+max(horizon, update gap) and flags horizons shorter than the indicator's own cadence
+(dagger) as largely re-testing the same release rather than independent information.
+
+--include-diff also tests each indicator's day-over-day CHANGE, scored only on days the
+value actually changed (so a monthly indicator's non-informative zero-diff days between
+releases don't dilute the test). Level-only by default to keep the report compact; the
+diff variant only feeds the predictability heatmap, not the regime pages (regime
+bucketing is defined on levels).
+
+--buckets 5 (default, quintiles) or 10 (deciles): percentile buckets of the indicator's
+own full-sample distribution.
+
+This is a DESCRIPTIVE / full-sample screening tool, not a backtest -- no in-sample/
+out-of-sample split, no walk-forward. Use it to find and characterize candidates, then
+validate anything promising with fair_value_regression.py + backtest_fair_value.py.
+
+Outputs (written next to --input, prefixed with its stem) -- everything in one report plus
+one data file, nothing else to cross-reference:
+    <stem>_indicator_report.pdf   ONE file, every page: cover, an all-indicators
+                                   predictability heatmap, a top-results + frequency +
+                                   caveats page, then one self-contained page per
+                                   indicator (both regime heatmaps + a table with the
+                                   exact regime numbers AND that indicator's HAC
+                                   t-stats by horizon)
+    <stem>_indicator_screen.csv   ONE table, both analyses stacked long-form with a
+                                   test_type column ("predictability" / "regime") --
+                                   filter on that column to pull either one back out
+"""
+
+import argparse
+import sys
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+
+import statsmodels.api as sm
+from scipy.stats import pearsonr, spearmanr
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from backtest_fair_value import load_price_index  # noqa: E402
+
+warnings.filterwarnings("ignore")
+
+MISSING_TOKENS = {".", "#N/A", "NA", "N/A", "", "#VALUE!"}
+
+BUCKET_LABELS = {
+    5: ["Very Low", "Low", "Mid", "High", "Very High"],
+    10: ["D1 (lowest)", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10 (highest)"],
+}
+
+
+# ---------------------------------------------------------------- data loading
+
+def load_indicators(path, sheet=None):
+    xls = pd.ExcelFile(path)
+    if sheet is None:
+        candidates = [s for s in xls.sheet_names if s.lower() in ("daily",)]
+        if not candidates:
+            candidates = [s for s in xls.sheet_names if s.lower() not in ("readme", "notes", "info", "sheet1")]
+        if not candidates:
+            raise SystemExit(f"Couldn't auto-detect the indicator sheet in {path}; pass --sheet explicitly. "
+                              f"Sheets found: {xls.sheet_names}")
+        sheet = candidates[0]
+
+    raw = pd.read_excel(path, sheet_name=sheet)
+    raw = raw.replace(list(MISSING_TOKENS), np.nan)
+    cols = list(raw.columns)
+    if len(cols) < 2:
+        raise SystemExit(f"Sheet '{sheet}' needs a date column plus at least one indicator column, found: {cols}")
+
+    date_col = cols[0]
+    raw[date_col] = pd.to_datetime(raw[date_col], errors="coerce")
+    raw = raw.dropna(subset=[date_col]).copy()
+
+    indicator_cols = []
+    for c in cols[1:]:
+        raw[c] = pd.to_numeric(raw[c], errors="coerce")
+        if raw[c].notna().any():
+            indicator_cols.append(c)
+
+    raw = raw.set_index(date_col).sort_index()
+    return raw[indicator_cols], sheet, indicator_cols
+
+
+def detect_frequency(series):
+    """Infers how often a column actually updates by measuring the gap between value
+    CHANGES (not calendar rows) -- a monthly series stepped into a daily grid shows the
+    same value for ~21 rows between releases, and the median gap between real changes
+    reveals that even though every row has a date."""
+    s = series.dropna()
+    if len(s) < 3:
+        return {"label": "unknown", "median_gap_days": float("nan"), "n_updates": 0}
+    changed = s.diff().fillna(1) != 0
+    change_dates = s.index[changed]
+    if len(change_dates) < 2:
+        return {"label": "constant", "median_gap_days": float("nan"), "n_updates": len(change_dates)}
+    gaps = np.diff(change_dates.values).astype("timedelta64[D]").astype(float)
+    median_gap = float(np.median(gaps))
+    if median_gap <= 1.5:
+        label = "daily"
+    elif median_gap <= 9:
+        label = "weekly"
+    elif median_gap <= 45:
+        label = "monthly"
+    elif median_gap <= 100:
+        label = "quarterly"
+    else:
+        label = f"~{median_gap:.0f}d"
+    return {"label": label, "median_gap_days": median_gap, "n_updates": len(change_dates)}
+
+
+# ---------------------------------------------------------------- predictability stats
+
+def hac_tstat(x, y, lag):
+    """Regress y on x with a constant, HAC (Newey-West) standard errors. Returns (slope, t, p)."""
+    X = sm.add_constant(x)
+    lag = max(int(lag), 1)
+    model = sm.OLS(y, X, missing="drop").fit(cov_type="HAC", cov_kwds={"maxlags": lag})
+    return float(model.params.iloc[1]), float(model.tvalues.iloc[1]), float(model.pvalues.iloc[1])
+
+
+def quintile_spread(x, y):
+    try:
+        q = pd.qcut(x, 5, labels=False, duplicates="drop")
+    except ValueError:
+        return float("nan")
+    grp = pd.DataFrame({"q": q, "y": y}).dropna().groupby("q")["y"].mean()
+    if len(grp) < 2:
+        return float("nan")
+    return float(grp.iloc[-1] - grp.iloc[0])
+
+
+def hit_rate(x, y):
+    med = x.median()
+    pred_up = x > med
+    actual_up = y > 0
+    valid = x.notna() & y.notna()
+    if valid.sum() == 0:
+        return float("nan")
+    return float((pred_up[valid] == actual_up[valid]).mean())
+
+
+def stars(p):
+    if np.isnan(p):
+        return ""
+    if p < 0.01:
+        return "***"
+    if p < 0.05:
+        return "**"
+    if p < 0.10:
+        return "*"
+    return ""
+
+
+# ---------------------------------------------------------------- regime buckets
+
+def assign_buckets(series, n_buckets):
+    labels = BUCKET_LABELS[n_buckets]
+    try:
+        bucket = pd.qcut(series, n_buckets, labels=labels, duplicates="drop")
+    except ValueError:
+        return None
+    if bucket.cat.categories.size < n_buckets:
+        return None
+    return bucket
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Combined predictability + regime-conditional-return screen for every indicator in 'Daily' vs. the asset in 'Sheet1'")
+    p.add_argument("input", help="Excel file with a 'Daily' sheet (indicators) and a 'Sheet1' sheet (asset total-return index)")
+    p.add_argument("--sheet", default=None, help="Indicator sheet name (default: auto-detect 'Daily')")
+    p.add_argument("--indicators", default=None, help="Comma-separated subset of indicator columns to test (default: all in the sheet)")
+    p.add_argument("--price-file", default=None, help="Excel file with the asset's total-return index (default: same as --input)")
+    p.add_argument("--price-sheet", default=None, help="Asset sheet name (default: auto-detect, e.g. 'Sheet1')")
+    p.add_argument("--price-col", default=None, help="Asset value column (default: second column of the sheet)")
+    p.add_argument("--horizons", default="1,5,10,21,63",
+                    help="Comma-separated forward horizons in trading days (default 1,5,10,21,63 = 1d/1wk/2wk/1mo/1qtr)")
+    p.add_argument("--include-diff", action="store_true",
+                    help="Also test each indicator's day-over-day change in the predictability heatmap (level only feeds the regime pages)")
+    p.add_argument("--buckets", type=int, choices=[5, 10], default=5,
+                    help="5 = quintiles (default), 10 = deciles -- regime resolution for the regime pages")
+    p.add_argument("--out-dir", default=None)
+    args = p.parse_args()
+
+    input_path = Path(args.input)
+    price_path = Path(args.price_file) if args.price_file else input_path
+    out_dir = Path(args.out_dir) if args.out_dir else input_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = input_path.stem
+
+    indicators, sheet_used, ind_cols_all = load_indicators(input_path, args.sheet)
+    if args.indicators:
+        ind_cols = [c.strip() for c in args.indicators.split(",")]
+        missing = [c for c in ind_cols if c not in ind_cols_all]
+        if missing:
+            raise SystemExit(f"Requested indicator columns not found: {missing}\nAvailable: {ind_cols_all}")
+    else:
+        ind_cols = ind_cols_all
+
+    price, price_sheet_used, price_col_used = load_price_index(price_path, args.price_sheet, args.price_col)
+    horizons = [int(h.strip()) for h in args.horizons.split(",")]
+    labels = BUCKET_LABELS[args.buckets]
+
+    merged = indicators[ind_cols].join(price, how="inner").sort_index()
+    freq_info = {c: detect_frequency(merged[c]) for c in ind_cols}
+
+    # ============================================================ 1. PREDICTABILITY
+
+    variants = {}
+    variant_freq = {}
+    for c in ind_cols:
+        variants[c] = merged[c]
+        variant_freq[c] = freq_info[c]
+        if args.include_diff:
+            chg = merged[c].diff()
+            chg = chg.where(chg != 0)
+            variants[f"{c} (chg)"] = chg
+            variant_freq[f"{c} (chg)"] = freq_info[c]
+
+    pred_rows = []
+    for name, series in variants.items():
+        gap_days = variant_freq[name]["median_gap_days"]
+        freq_label = variant_freq[name]["label"]
+        for h in horizons:
+            fwd_ret = merged["price_index"].shift(-h) / merged["price_index"] - 1.0
+            pair = pd.DataFrame({"x": series, "y": fwd_ret}).dropna()
+            n = len(pair)
+            lag_used = int(np.ceil(max(h, gap_days if np.isfinite(gap_days) else 0)))
+            thin_horizon = np.isfinite(gap_days) and h < gap_days
+            if n < 30:
+                pred_rows.append({"indicator": name, "horizon": h, "n": n, "detected_frequency": freq_label,
+                                  "hac_lag_used": lag_used, "thin_horizon": thin_horizon, "pearson_corr": np.nan,
+                                  "spearman_ic": np.nan, "hac_tstat": np.nan, "p_value": np.nan,
+                                  "quintile_spread": np.nan, "hit_rate": np.nan, "sig": ""})
+                continue
+            pear = float(pearsonr(pair["x"], pair["y"])[0])
+            spear = float(spearmanr(pair["x"], pair["y"])[0])
+            _, tstat, pval = hac_tstat(pair["x"], pair["y"], lag=lag_used)
+            qspread = quintile_spread(pair["x"], pair["y"])
+            hr = hit_rate(pair["x"], pair["y"])
+            pred_rows.append({"indicator": name, "horizon": h, "n": n, "detected_frequency": freq_label,
+                              "hac_lag_used": lag_used, "thin_horizon": thin_horizon, "pearson_corr": pear,
+                              "spearman_ic": spear, "hac_tstat": tstat, "p_value": pval,
+                              "quintile_spread": qspread, "hit_rate": hr, "sig": stars(pval)})
+
+    pred_results = pd.DataFrame(pred_rows)
+
+    n_tests = pred_results["p_value"].notna().sum()
+    bonferroni_alpha = 0.05 / n_tests if n_tests else float("nan")
+
+    pred_pivot = pred_results.pivot(index="indicator", columns="horizon", values="hac_tstat").reindex(columns=horizons)
+    # HAC t-stat lookup for level-only rows, used again on each indicator's regime page
+    level_tstat = {(r["indicator"], r["horizon"]): r["hac_tstat"] for _, r in pred_results.iterrows() if r["indicator"] in ind_cols}
+    level_sig = {(r["indicator"], r["horizon"]): r["sig"] for _, r in pred_results.iterrows() if r["indicator"] in ind_cols}
+
+    # ============================================================ 2. REGIME RETURNS
+
+    fwd_returns = {h: merged["price_index"].shift(-h) / merged["price_index"] - 1.0 for h in horizons}
+    trail_returns = {h: merged["price_index"] / merged["price_index"].shift(h) - 1.0 for h in horizons}
+
+    regime_rows = []
+    regime_text_blocks = []
+    pdf_path = out_dir / f"{stem}_indicator_report.pdf"
+
+    with PdfPages(pdf_path) as pdf:
+        # --- cover page ---
+        fig_cov = plt.figure(figsize=(11, 8.5))
+        fig_cov.text(0.5, 0.90, "Indicator Screen Report", ha="center", fontsize=20, weight="bold")
+        fig_cov.text(0.5, 0.85, f"{input_path.name}", ha="center", fontsize=12, color="gray")
+        cover_lines = [
+            f"Asset: {price_col_used}  [{price_sheet_used}]  in {Path(args.price_file or args.input).name}",
+            f"Indicators: {sheet_used} sheet  ({len(ind_cols)} tested"
+            f"{', level + day-over-day change' if args.include_diff else ', level only'})",
+            f"Horizons (trading days): {horizons}",
+            f"Regime buckets: {args.buckets} ({', '.join(labels)})",
+            f"Predictability tests run: {n_tests}   Bonferroni-adjusted 5% bar: p < {bonferroni_alpha:.5f}",
+            "",
+            "Page 2 is an all-indicators predictability heatmap (HAC t-stat of indicator level/change on",
+            "day t vs. the asset's forward return) -- fast triage across everything at once.",
+            "",
+            "Each indicator then gets its own page: two regime heatmaps -- forward return (predictive:",
+            "what tends to happen after the indicator lands in this regime) and trailing rolling return",
+            "(descriptive: what the asset has been doing while the indicator sat there) -- plus a table",
+            "with the exact regime numbers AND that indicator's own HAC t-stats by horizon underneath.",
+            "",
+            "This is a descriptive, full-sample screen, not a backtest: no in-sample/out-of-sample split,",
+            "no walk-forward. Treat a promising result as a candidate to validate with",
+            "fair_value_regression.py + backtest_fair_value.py, not a result to trade on directly.",
+            "",
+            "Regimes are full-sample percentile buckets of each indicator's OWN history -- 'Very High'",
+            "for one indicator is not the same absolute level as 'Very High' for another. HAC t-stat lag",
+            "= max(horizon, indicator's own update gap); a dagger (†) flags a horizon shorter than the",
+            "indicator's own cadence -- largely re-testing the same release, not independent information.",
+        ]
+        fig_cov.text(0.08, 0.76, "\n".join(cover_lines), ha="left", va="top", fontsize=9.5, family="monospace")
+        fig_cov.text(0.5, 0.03, "Indicators on the following pages:  " + ", ".join(ind_cols),
+                     ha="center", fontsize=9, color="gray", wrap=True)
+        pdf.savefig(fig_cov)
+        plt.close(fig_cov)
+
+        # --- predictability heatmap page (all indicators) ---
+        fig_h = max(3, 0.45 * len(pred_pivot) + 1.5)
+        fig_p, ax_p = plt.subplots(figsize=(2.2 * len(horizons) + 2, fig_h))
+        vmax = np.nanmax(np.abs(pred_pivot.values)) if np.isfinite(pred_pivot.values).any() else 1
+        vmax = max(vmax, 2.0)
+        im = ax_p.imshow(pred_pivot.values, cmap="RdYlGn", vmin=-vmax, vmax=vmax, aspect="auto")
+        ax_p.set_xticks(range(len(pred_pivot.columns)))
+        ax_p.set_xticklabels([f"{h}d" for h in pred_pivot.columns])
+        ax_p.set_yticks(range(len(pred_pivot.index)))
+        ax_p.set_yticklabels([f"{name}  [{variant_freq[name]['label']}]" for name in pred_pivot.index])
+        for i in range(pred_pivot.shape[0]):
+            for j in range(pred_pivot.shape[1]):
+                v = pred_pivot.values[i, j]
+                if np.isfinite(v):
+                    row = pred_results[(pred_results["indicator"] == pred_pivot.index[i]) &
+                                        (pred_results["horizon"] == pred_pivot.columns[j])].iloc[0]
+                    txt = f"{v:.1f}{row['sig']}" + ("†" if row["thin_horizon"] else "")
+                    ax_p.text(j, i, txt, ha="center", va="center", fontsize=9,
+                              color="black" if abs(v) < vmax * 0.6 else "white")
+        ax_p.set_title(f"Predictive power (HAC t-stat) of indicator level -> forward return\n"
+                        f"{input_path.name} [{sheet_used}] vs. {price_col_used} [{price_sheet_used}]  "
+                        f"(* p<.10  ** p<.05  *** p<.01;  † = horizon shorter than update cadence)", fontsize=10)
+        fig_p.colorbar(im, ax=ax_p, label="HAC t-stat", shrink=0.8)
+        fig_p.tight_layout()
+        pdf.savefig(fig_p)
+        plt.close(fig_p)
+
+        # --- top-results / frequency / caveats text page ---
+        top = pred_results.dropna(subset=["hac_tstat"]).reindex(
+            pred_results["hac_tstat"].abs().sort_values(ascending=False).index).head(10)
+        name_w = max(22, max((len(str(n)) for n in pred_results["indicator"]), default=22) + 1)
+        ind_name_w = max(22, max((len(c) for c in ind_cols), default=22) + 1)
+
+        text_lines = []
+        text_lines.append("Detected update frequency  (measures how often the value actually changes, not row")
+        text_lines.append("count -- a monthly series stepped into a daily grid is detected as monthly):")
+        for c in ind_cols:
+            fi = freq_info[c]
+            gap_txt = f"{fi['median_gap_days']:.0f}d gap" if np.isfinite(fi["median_gap_days"]) else "n/a"
+            text_lines.append(f"  {c:<{ind_name_w}}{fi['label']:<10}({gap_txt}, {fi['n_updates']} updates)")
+        text_lines.append("")
+        text_lines.append(f"Top predictability results by |HAC t-stat|  ({n_tests} tests run, Bonferroni-adjusted")
+        text_lines.append(f"5% bar needs p < {bonferroni_alpha:.5f} -- plain *,**,*** below do NOT correct for this):")
+        text_lines.append(f"{'Indicator':<{name_w}}{'Freq':<9}{'Hor':>5}{'Corr':>7}{'Spear':>7}{'t-stat':>8}{'p-val':>8}{'QSprd':>8}{'Hit%':>7}")
+        for _, r in top.iterrows():
+            flag = "†" if r["thin_horizon"] else " "
+            text_lines.append(f"{r['indicator']:<{name_w}}{r['detected_frequency']:<9}{int(r['horizon']):>4}d"
+                              f"{r['pearson_corr']:>7.2f}{r['spearman_ic']:>7.2f}{r['hac_tstat']:>7.2f}{r['sig']:<3}"
+                              f"{r['p_value']:>7.3f}{r['quintile_spread']:>8.2%}{r['hit_rate']:>7.1%}{flag}")
+        text_lines.append("† = horizon shorter than the indicator's own update cadence, largely re-testing the")
+        text_lines.append("    same release rather than independent information.")
+        text_lines.append("")
+        text_lines.append("Caveats (apply to both the predictability heatmap above and the regime pages that")
+        text_lines.append("follow):")
+        text_lines.append("  - Descriptive/full-sample screen, not a backtest: no in-sample/out-of-sample split")
+        text_lines.append("    and no walk-forward re-estimation (unlike fair_value_regression.py /")
+        text_lines.append("    backtest_fair_value.py). Use this to find candidates, then validate promising")
+        text_lines.append("    ones properly with those tools, not as a result to trade on directly.")
+        text_lines.append(f"  - {n_tests} predictability tests were run at once -- with this many comparisons,")
+        text_lines.append("    some will look significant by chance. The Bonferroni bar above is a rough guide")
+        text_lines.append("    for what survives that.")
+        text_lines.append("  - Every predictability test is predictive by construction (indicator at day t vs.")
+        text_lines.append("    return AFTER day t), so it doesn't pick up a same-day mechanical identity even if")
+        text_lines.append("    a column is the asset's own yield/price -- still worth knowing which columns are")
+        text_lines.append("    the same instrument as the asset when interpreting results.")
+        text_lines.append("  - Regimes (on the following pages) are full-sample percentile buckets of each")
+        text_lines.append("    indicator's OWN history -- 'Very High' for one indicator is not the same absolute")
+        text_lines.append("    level as 'Very High' for another.")
+        text_lines.append("  - Forward and trailing returns at the same horizon overlap heavily day to day (a")
+        text_lines.append("    slow-moving indicator's 'Very High' days cluster together in time), so the")
+        text_lines.append("    effective number of independent episodes is smaller than raw counts suggest.")
+
+        fig_txt = plt.figure(figsize=(11, 8.5))
+        fig_txt.text(0.5, 0.96, "Detail: Top Results, Update Frequency & Caveats", ha="center", fontsize=14, weight="bold")
+        fig_txt.text(0.06, 0.90, "\n".join(text_lines), ha="left", va="top", fontsize=7.6, family="monospace")
+        pdf.savefig(fig_txt)
+        plt.close(fig_txt)
+
+        # --- per-indicator regime pages ---
+        for c in ind_cols:
+            bucket = assign_buckets(merged[c], args.buckets)
+            freq = freq_info[c]
+            if bucket is None:
+                regime_text_blocks.append(f"Indicator: {c} -- skipped (not enough distinct values for {args.buckets} buckets)")
+                continue
+
+            block = [f"Indicator: {c}  [{freq['label']}]  ({args.buckets} buckets, n={bucket.notna().sum()})"]
+            header = f"{'Regime':<14}{'%time':>7}" + "".join(f"{'Fwd '+str(h)+'d':>10}" for h in horizons) + \
+                     " |" + "".join(f"{'Roll '+str(h)+'d':>10}" for h in horizons)
+            block.append(header)
+
+            fwd_grid = np.full((len(labels), len(horizons)), np.nan)
+            trail_grid = np.full((len(labels), len(horizons)), np.nan)
+            table_rows = []
+
+            for bi, lab in enumerate(labels):
+                mask = bucket == lab
+                pct_time = float(mask.mean())
+                row_vals = []
+                for hi, h in enumerate(horizons):
+                    fwd_mean = float(fwd_returns[h][mask].mean())
+                    fwd_n = int(fwd_returns[h][mask].notna().sum())
+                    trail_mean = float(trail_returns[h][mask].mean())
+                    trail_n = int(trail_returns[h][mask].notna().sum())
+                    fwd_grid[bi, hi] = fwd_mean
+                    trail_grid[bi, hi] = trail_mean
+                    regime_rows.append({"indicator": c, "regime": lab, "buckets": args.buckets, "horizon": h,
+                                        "pct_time": pct_time, "avg_forward_return": fwd_mean, "forward_n": fwd_n,
+                                        "avg_trailing_return": trail_mean, "trailing_n": trail_n})
+                    row_vals.append(fwd_mean)
+                fwd_txt = "".join(f"{v:>10.2%}" for v in row_vals)
+                trail_txt = "".join(f"{trail_grid[bi, hi]:>10.2%}" for hi in range(len(horizons)))
+                block.append(f"{lab:<14}{pct_time:>7.1%}{fwd_txt} |{trail_txt}")
+                table_row = [lab, f"{pct_time:.1%}"]
+                table_row += [f"{fwd_grid[bi, hi]:.2%}" for hi in range(len(horizons))]
+                table_row += [f"{trail_grid[bi, hi]:.2%}" for hi in range(len(horizons))]
+                table_rows.append(table_row)
+
+            base_fwd = [float(fwd_returns[h].mean()) for h in horizons]
+            base_trail = [float(trail_returns[h].mean()) for h in horizons]
+            base_fwd_txt = "".join(f"{v:>10.2%}" for v in base_fwd)
+            base_trail_txt = "".join(f"{v:>10.2%}" for v in base_trail)
+            block.append(f"{'All (baseline)':<14}{'100%':>7}{base_fwd_txt} |{base_trail_txt}")
+            block.append("")
+            regime_text_blocks.append("\n".join(block))
+            table_rows.append(["All (baseline)", "100%"] + [f"{v:.2%}" for v in base_fwd] + [f"{v:.2%}" for v in base_trail])
+
+            # extra row: this indicator's own HAC t-stat by horizon (from the predictability test),
+            # placed under the Fwd Nd columns so the regime effect and its statistical backing sit together
+            tstat_row = ["t-stat (level)", ""]
+            for h in horizons:
+                t = level_tstat.get((c, h), float("nan"))
+                sig = level_sig.get((c, h), "")
+                tstat_row.append(f"{t:.2f}{sig}" if np.isfinite(t) else "n/a")
+            tstat_row += ["" for _ in horizons]
+            table_rows.append(tstat_row)
+
+            # --- page: two heatmaps on top, exact-number + t-stat table underneath ---
+            fig = plt.figure(figsize=(11, 8.5))
+            gs = fig.add_gridspec(2, 2, height_ratios=[2.2, 1.7], hspace=0.35, wspace=0.3,
+                                   top=0.90, bottom=0.06, left=0.08, right=0.96)
+            ax_fwd = fig.add_subplot(gs[0, 0])
+            ax_trail = fig.add_subplot(gs[0, 1])
+            ax_table = fig.add_subplot(gs[1, :])
+            ax_table.axis("off")
+
+            for ax, grid, title in [(ax_fwd, fwd_grid, "Forward return (predictive)"),
+                                    (ax_trail, trail_grid, "Trailing rolling return (descriptive)")]:
+                vmax_g = np.nanmax(np.abs(grid)) if np.isfinite(grid).any() else 0.01
+                vmax_g = max(vmax_g, 0.005)
+                im_g = ax.imshow(grid, cmap="RdYlGn", vmin=-vmax_g, vmax=vmax_g, aspect="auto")
+                ax.set_xticks(range(len(horizons)))
+                ax.set_xticklabels([f"{h}d" for h in horizons])
+                ax.set_yticks(range(len(labels)))
+                ax.set_yticklabels(labels)
+                for bi in range(len(labels)):
+                    for hi in range(len(horizons)):
+                        v = grid[bi, hi]
+                        if np.isfinite(v):
+                            ax.text(hi, bi, f"{v:.1%}", ha="center", va="center", fontsize=9,
+                                    color="black" if abs(v) < vmax_g * 0.6 else "white")
+                ax.set_title(title, fontsize=10)
+                fig.colorbar(im_g, ax=ax, shrink=0.75)
+
+            col_labels = ["Regime", "%time"] + [f"Fwd {h}d" for h in horizons] + [f"Roll {h}d" for h in horizons]
+            n_val_cols = 2 * len(horizons)
+            first_col_w = 0.16
+            pct_col_w = 0.06
+            val_col_w = (1.0 - first_col_w - pct_col_w) / n_val_cols
+            col_widths = [first_col_w, pct_col_w] + [val_col_w] * n_val_cols
+            tbl = ax_table.table(cellText=table_rows, colLabels=col_labels, colWidths=col_widths,
+                                  loc="center", cellLoc="center")
+            tbl.auto_set_font_size(False)
+            tbl.set_fontsize(8)
+            tbl.scale(1, 1.4)
+            for j in range(len(col_labels)):
+                tbl[0, j].set_facecolor("#dddddd")
+                tbl[0, j].set_text_props(weight="bold")
+            base_row_i = len(table_rows) - 1  # baseline row (t-stat row is the last one)
+            for j in range(len(col_labels)):
+                tbl[base_row_i, j].set_facecolor("#f0f0f0")
+            tstat_row_i = len(table_rows)
+            for j in range(len(col_labels)):
+                tbl[tstat_row_i, j].set_facecolor("#eaf2fb")
+                tbl[tstat_row_i, j].set_text_props(style="italic")
+
+            fig.suptitle(f"{c}  [{freq['label']}]  regimes vs. {price_col_used} return  "
+                         f"({args.buckets}-bucket, full sample, n={bucket.notna().sum()})", fontsize=12)
+            pdf.savefig(fig)
+            plt.close(fig)
+
+    regime_results = pd.DataFrame(regime_rows)
+
+    # ============================================================ one merged CSV
+
+    pred_out = pred_results.copy()
+    pred_out.insert(0, "test_type", "predictability")
+    regime_out = regime_results.copy()
+    regime_out.insert(0, "test_type", "regime")
+    combined = pd.concat([pred_out, regime_out], ignore_index=True, sort=False)
+    csv_path = out_dir / f"{stem}_indicator_screen.csv"
+    combined.to_csv(csv_path, index=False)
+
+    print(f"Indicator screen: predictability + regime-conditional returns (descriptive, full-sample)")
+    print(f"Indicators: {sheet_used} in {input_path.name}  ({len(ind_cols)} tested"
+          f"{', level + day-over-day change' if args.include_diff else ', level only'})")
+    print(f"Asset: {price_col_used} [{price_sheet_used}] in {Path(args.price_file or args.input).name}")
+    print(f"Horizons tested (trading days): {horizons}   Regime buckets: {args.buckets}")
+    print(f"Predictability tests run: {n_tests}   Bonferroni-adjusted 5% bar: p < {bonferroni_alpha:.5f}")
+    print(f"\nWrote:\n  {pdf_path}\n  {csv_path}")
+
+
+if __name__ == "__main__":
+    main()
