@@ -64,7 +64,6 @@ one data file, nothing else to cross-reference:
 """
 
 import argparse
-import sys
 import warnings
 from pathlib import Path
 
@@ -77,9 +76,6 @@ from matplotlib.backends.backend_pdf import PdfPages
 
 import statsmodels.api as sm
 from scipy.stats import pearsonr, spearmanr
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from backtest_fair_value import load_price_index  # noqa: E402
 
 warnings.filterwarnings("ignore")
 
@@ -122,6 +118,37 @@ def load_indicators(path, sheet=None):
 
     raw = raw.set_index(date_col).sort_index()
     return raw[indicator_cols], sheet, indicator_cols
+
+
+def load_price_index(path, sheet=None, col=None):
+    """Loads the asset's total-return index from an Excel sheet (default: auto-detect
+    a sheet that isn't 'Daily'/'README'/etc, e.g. 'Sheet1'; default value column: the
+    second column). Returns (series named 'price_index', sheet name used, column name used)."""
+    xls = pd.ExcelFile(path)
+    if sheet is None:
+        candidates = [s for s in xls.sheet_names if s.lower() not in ("readme", "notes", "info", "daily")]
+        if not candidates:
+            raise SystemExit(f"Couldn't auto-detect a price sheet in {path}; pass --price-sheet explicitly. "
+                              f"Sheets found: {xls.sheet_names}")
+        sheet = candidates[0]
+
+    raw = pd.read_excel(path, sheet_name=sheet)
+    cols = list(raw.columns)
+    if len(cols) < 2:
+        raise SystemExit(f"Sheet '{sheet}' needs at least a date column and a value column, found: {cols}")
+
+    date_col = cols[0]
+    value_col = col if col else cols[1]
+    if value_col not in cols:
+        raise SystemExit(f"Column '{value_col}' not found in sheet '{sheet}'. Available: {cols}")
+
+    raw[date_col] = pd.to_datetime(raw[date_col], errors="coerce")
+    raw = raw.dropna(subset=[date_col])
+    raw[value_col] = pd.to_numeric(raw[value_col], errors="coerce")
+    raw = raw.dropna(subset=[value_col])
+    s = raw.set_index(date_col)[value_col].sort_index()
+    s.name = "price_index"
+    return s, sheet, value_col
 
 
 def detect_frequency(series):
