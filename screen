@@ -31,7 +31,7 @@ Usage:
         python indicator_screen.py
     A path typed on the command line overrides INPUT_FILE for a one-off run, and the
     other flags below still work either way:
-        python indicator_screen.py Indicator.xlsx --horizons 1,5,10,21,63
+        python indicator_screen.py Indicator.xlsx --horizons 10,21,42,63,126
         python indicator_screen.py Indicator.xlsx --indicators VIXCLS,DGS2 --buckets 10
         python indicator_screen.py Indicator.xlsx --include-diff
 
@@ -58,10 +58,11 @@ Outputs (written next to --input, prefixed with its stem) -- everything in one r
 one data file, nothing else to cross-reference:
     <stem>_indicator_report.pdf   ONE file, every page: cover, an all-indicators
                                    predictability heatmap, a top-results + frequency +
-                                   caveats page, then one self-contained page per
-                                   indicator (both regime heatmaps + a table with the
-                                   exact regime numbers AND that indicator's HAC
-                                   t-stats by horizon)
+                                   caveats page, then TWO pages per indicator -- (1) both
+                                   regime heatmaps + a table with the exact regime numbers
+                                   AND that indicator's HAC t-stats by horizon, and (2) a
+                                   dual-axis time series of the asset's 6-month rolling
+                                   return against the indicator's own level over time
     <stem>_indicator_screen.csv   ONE table, both analyses stacked long-form with a
                                    test_type column ("predictability" / "regime") --
                                    filter on that column to pull either one back out
@@ -97,6 +98,16 @@ BUCKET_LABELS = {
     5: ["Very Low", "Low", "Mid", "High", "Very High"],
     10: ["D1 (lowest)", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10 (highest)"],
 }
+
+ROLL_WINDOW_DAYS = 126  # ~6 trading months (21 trading days/month x 6), used for the time-series page
+
+# Human-readable labels for the standard horizon set (21 trading days/month). Any horizon
+# not in this map (e.g. a custom --horizons value) falls back to "{h}d".
+HORIZON_LABELS = {10: "10d", 21: "1M", 42: "2M", 63: "3M", 126: "6M"}
+
+
+def hlabel(h):
+    return HORIZON_LABELS.get(h, f"{h}d")
 
 
 # ---------------------------------------------------------------- data loading
@@ -257,8 +268,9 @@ def main():
     p.add_argument("--price-file", default=None, help="Excel file with the asset's total-return index (default: same as --input)")
     p.add_argument("--price-sheet", default=None, help="Asset sheet name (default: auto-detect, e.g. 'Sheet1')")
     p.add_argument("--price-col", default=None, help="Asset value column (default: second column of the sheet)")
-    p.add_argument("--horizons", default="1,5,10,21,63",
-                    help="Comma-separated forward horizons in trading days (default 1,5,10,21,63 = 1d/1wk/2wk/1mo/1qtr)")
+    p.add_argument("--horizons", default="10,21,42,63,126",
+                    help="Comma-separated forward horizons in trading days (default 10,21,42,63,126 = "
+                         "10d/1M/2M/3M/6M, shown with those labels; any other value displays as '{h}d')")
     p.add_argument("--include-diff", action="store_true",
                     help="Also test each indicator's day-over-day change in the predictability heatmap (level only feeds the regime pages)")
     p.add_argument("--buckets", type=int, choices=[5, 10], default=5,
@@ -355,17 +367,19 @@ def main():
             f"Asset: {price_col_used}  [{price_sheet_used}]  in {Path(args.price_file or args.input).name}",
             f"Indicators: {sheet_used} sheet  ({len(ind_cols)} tested"
             f"{', level + day-over-day change' if args.include_diff else ', level only'})",
-            f"Horizons (trading days): {horizons}",
+            f"Horizons: {', '.join(hlabel(h) for h in horizons)}  (trading days: {horizons})",
             f"Regime buckets: {args.buckets} ({', '.join(labels)})",
             f"Predictability tests run: {n_tests}   Bonferroni-adjusted 5% bar: p < {bonferroni_alpha:.5f}",
             "",
             "Page 2 is an all-indicators predictability heatmap (HAC t-stat of indicator level/change on",
             "day t vs. the asset's forward return) -- fast triage across everything at once.",
             "",
-            "Each indicator then gets its own page: two regime heatmaps -- forward return (predictive:",
+            "Each indicator then gets two pages: (1) two regime heatmaps -- forward return (predictive:",
             "what tends to happen after the indicator lands in this regime) and trailing rolling return",
             "(descriptive: what the asset has been doing while the indicator sat there) -- plus a table",
-            "with the exact regime numbers AND that indicator's own HAC t-stats by horizon underneath.",
+            "with the exact regime numbers AND that indicator's own HAC t-stats by horizon underneath;",
+            "(2) a time-series chart of the asset's 6-month rolling return against the indicator's own",
+            "level (dual axis), so you can eyeball the relationship over time, not just averaged by regime.",
             "",
             "This is a descriptive, full-sample screen, not a backtest: no in-sample/out-of-sample split,",
             "no walk-forward. Treat a promising result as a candidate to validate with",
@@ -389,7 +403,7 @@ def main():
         vmax = max(vmax, 2.0)
         im = ax_p.imshow(pred_pivot.values, cmap="RdYlGn", vmin=-vmax, vmax=vmax, aspect="auto")
         ax_p.set_xticks(range(len(pred_pivot.columns)))
-        ax_p.set_xticklabels([f"{h}d" for h in pred_pivot.columns])
+        ax_p.set_xticklabels([hlabel(h) for h in pred_pivot.columns])
         ax_p.set_yticks(range(len(pred_pivot.index)))
         ax_p.set_yticklabels([f"{name}  [{variant_freq[name]['label']}]" for name in pred_pivot.index])
         for i in range(pred_pivot.shape[0]):
@@ -428,7 +442,7 @@ def main():
         text_lines.append(f"{'Indicator':<{name_w}}{'Freq':<9}{'Hor':>5}{'Corr':>7}{'Spear':>7}{'t-stat':>8}{'p-val':>8}{'QSprd':>8}{'Hit%':>7}")
         for _, r in top.iterrows():
             flag = "†" if r["thin_horizon"] else " "
-            text_lines.append(f"{r['indicator']:<{name_w}}{r['detected_frequency']:<9}{int(r['horizon']):>4}d"
+            text_lines.append(f"{r['indicator']:<{name_w}}{r['detected_frequency']:<9}{hlabel(int(r['horizon'])):>5}"
                               f"{r['pearson_corr']:>7.2f}{r['spearman_ic']:>7.2f}{r['hac_tstat']:>7.2f}{r['sig']:<3}"
                               f"{r['p_value']:>7.3f}{r['quintile_spread']:>8.2%}{r['hit_rate']:>7.1%}{flag}")
         text_lines.append("† = horizon shorter than the indicator's own update cadence, largely re-testing the")
@@ -469,8 +483,8 @@ def main():
                 continue
 
             block = [f"Indicator: {c}  [{freq['label']}]  ({args.buckets} buckets, n={bucket.notna().sum()})"]
-            header = f"{'Regime':<14}{'%time':>7}" + "".join(f"{'Fwd '+str(h)+'d':>10}" for h in horizons) + \
-                     " |" + "".join(f"{'Roll '+str(h)+'d':>10}" for h in horizons)
+            header = f"{'Regime':<14}{'%time':>7}" + "".join(f"{'Fwd '+hlabel(h):>10}" for h in horizons) + \
+                     " |" + "".join(f"{'Roll '+hlabel(h):>10}" for h in horizons)
             block.append(header)
 
             fwd_grid = np.full((len(labels), len(horizons)), np.nan)
@@ -534,7 +548,7 @@ def main():
                 vmax_g = max(vmax_g, 0.005)
                 im_g = ax.imshow(grid, cmap="RdYlGn", vmin=-vmax_g, vmax=vmax_g, aspect="auto")
                 ax.set_xticks(range(len(horizons)))
-                ax.set_xticklabels([f"{h}d" for h in horizons])
+                ax.set_xticklabels([hlabel(h) for h in horizons])
                 ax.set_yticks(range(len(labels)))
                 ax.set_yticklabels(labels)
                 for bi in range(len(labels)):
@@ -546,7 +560,7 @@ def main():
                 ax.set_title(title, fontsize=10)
                 fig.colorbar(im_g, ax=ax, shrink=0.75)
 
-            col_labels = ["Regime", "%time"] + [f"Fwd {h}d" for h in horizons] + [f"Roll {h}d" for h in horizons]
+            col_labels = ["Regime", "%time"] + [f"Fwd {hlabel(h)}" for h in horizons] + [f"Roll {hlabel(h)}" for h in horizons]
             n_val_cols = 2 * len(horizons)
             first_col_w = 0.16
             pct_col_w = 0.06
@@ -572,6 +586,34 @@ def main():
                          f"({args.buckets}-bucket, full sample, n={bucket.notna().sum()})", fontsize=12)
             pdf.savefig(fig)
             plt.close(fig)
+
+            # --- page: time series, 6-month rolling return (left axis) vs. indicator level (right axis) ---
+            roll_6m = merged["price_index"] / merged["price_index"].shift(ROLL_WINDOW_DAYS) - 1.0
+            plot_df = pd.DataFrame({"roll_6m": roll_6m, "indicator": merged[c]}).dropna()
+            if len(plot_df) > 1:
+                fig_ts, ax_ret = plt.subplots(figsize=(11, 7))
+                color_ret = "tab:blue"
+                color_ind = "tab:red"
+                ax_ret.plot(plot_df.index, plot_df["roll_6m"], color=color_ret, linewidth=1.1,
+                            label=f"{price_col_used}: 6-month rolling return")
+                ax_ret.axhline(0, color="gray", linewidth=0.6, linestyle="--")
+                ax_ret.set_ylabel(f"{price_col_used}: 6-month rolling return", color=color_ret)
+                ax_ret.tick_params(axis="y", labelcolor=color_ret)
+                ax_ret.yaxis.set_major_formatter(plt.matplotlib.ticker.PercentFormatter(xmax=1.0))
+
+                ax_ind = ax_ret.twinx()
+                ax_ind.plot(plot_df.index, plot_df["indicator"], color=color_ind, linewidth=1.1, alpha=0.85,
+                            label=f"{c} (level, right axis)")
+                ax_ind.set_ylabel(f"{c}  [{freq['label']}]  (level)", color=color_ind)
+                ax_ind.tick_params(axis="y", labelcolor=color_ind)
+
+                lines1, labels1 = ax_ret.get_legend_handles_labels()
+                lines2, labels2 = ax_ind.get_legend_handles_labels()
+                ax_ret.legend(lines1 + lines2, labels1 + labels2, loc="upper left", fontsize=9)
+                ax_ret.set_title(f"{price_col_used}: 6-month rolling return vs. {c}  [{freq['label']}]", fontsize=12)
+                fig_ts.tight_layout()
+                pdf.savefig(fig_ts)
+                plt.close(fig_ts)
 
     regime_results = pd.DataFrame(regime_rows)
 
