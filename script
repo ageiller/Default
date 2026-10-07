@@ -17,6 +17,12 @@ Output workbook has FIVE sheets:
                      sector exposure & CCC concentration, sector distress by
                      OAS, sector exposure by size, top 5 issuers,
                      subordination breakdown, maturity wall.
+                     Spread-change additions (all market-value-weighted,
+                     from 'OAS MTD Change'): index OAS + ex-distressed OAS
+                     in the summary, full vs ex-distressed table, spread
+                     change by rating bucket (BB/B/CCC), top 5 issuers by
+                     spread widening, sector spread change, and a monthly
+                     BB/B/CCC maturity wall over the next 36 months.
     US default    — everything derivable from US_default.xlsx alone: top
                      defaulted issuers (last 12 months) and historical
                      defaults by sector (full history).
@@ -34,6 +40,7 @@ Usage:
 """
 
 import argparse
+import re
 from datetime import datetime
 
 import numpy as np
@@ -240,8 +247,58 @@ def _index_as_of_label(path: str) -> str:
     return str(raw.iat[0, 0]).strip()
 
 
+def _index_as_of_date(path: str) -> pd.Timestamp:
+    """Parse the MM/DD/YYYY date embedded in the index file's first cell
+    (e.g. 'H0A0 for 08/04/2026'). Falls back to today if not found."""
+    m = re.search(r"(\d{2}/\d{2}/\d{4})", _index_as_of_label(path))
+    return pd.to_datetime(m.group(1), format="%m/%d/%Y") if m else pd.Timestamp.today().normalize()
+
+
+# --- Spread-change helpers ----------------------------------------------------
+OAS_CHG = "OAS MTD Change"
+DISTRESS_OAS_THRESHOLD = 1000  # bps — issuer-level MV-wtd OAS at/above this = distressed issuer
+
+
+def _chg_valid(g: pd.DataFrame) -> pd.DataFrame:
+    """Bonds usable for spread-change maths: must have an 'OAS MTD Change'
+    (excludes new issues) AND a positive implied prior month-end OAS
+    (OAS - change > 0). Bonds with a non-positive prior OAS are priced to a
+    call/tender or carry a bad prior print in the source file, so their
+    'change' is not a credit move (e.g. prior 0bps -> 346bps with a positive
+    excess return)."""
+    v = g.dropna(subset=[OAS_CHG])
+    return v[(v["OAS"] - v[OAS_CHG]) > 0]
+
+
+def _mv_chg(g: pd.DataFrame) -> float:
+    """Market-value-weighted OAS MTD change over _chg_valid bonds, weights
+    re-normalised."""
+    v = _chg_valid(g)
+    if v.empty or v["% Mkt Value"].sum() == 0:
+        return np.nan
+    return np.average(v[OAS_CHG], weights=v["% Mkt Value"])
+
+
+def _spread_row(g: pd.DataFrame) -> dict:
+    """Current OAS, implied prior month-end OAS and MTD change, all MV-weighted
+    on the same bonds/weights so that Current - Prior = Change exactly."""
+    chg = _mv_chg(g)
+    cur = _wavg_mv(g, "OAS")
+    return {
+        "Wavg_OAS": cur,
+        "Wavg_OAS_PrevMonthEnd": cur - chg if pd.notna(chg) else np.nan,
+        "OAS_MTD_Chg_bps": chg,
+    }
+
+
+def _distressed_tickers(df: pd.DataFrame, threshold: float = DISTRESS_OAS_THRESHOLD) -> set:
+    iss = df.groupby("Ticker").apply(lambda g: _wavg_mv(g, "OAS"), include_groups=False)
+    return set(iss[iss >= threshold].index)
+
+
 def build_index_summary(path: str) -> dict:
     df = _load_index(path)
+    ex = df[~df["Ticker"].isin(_distressed_tickers(df))]
     summary = {
         "Index / As-of Date": _index_as_of_label(path),
         "Total Face Value ($mm)": df["Face Value_LOC"].sum(),
@@ -249,10 +306,105 @@ def build_index_summary(path: str) -> dict:
         "Number of Bonds": len(df),
         "Wtd Avg Price": _wavg_mv(df, "Price"),
         "Wtd Avg OAS (bps)": _wavg_mv(df, "OAS"),
+        "OAS MTD Change (bps)": _mv_chg(df),
+        f"Wtd Avg OAS ex-Distressed Issuers (bps)": _wavg_mv(ex, "OAS"),
+        f"OAS MTD Change ex-Distressed (bps)": _mv_chg(ex),
         "Wtd Avg Yield to Worst": _wavg_mv(df, "Yield to Worst (s.a.)") / 100.0,
         "Wtd Avg Effective Duration (yrs)": _wavg(df, "Effective Duration"),
     }
     return summary
+
+
+# --- NEW: Index spread, full vs ex-distressed issuers -----------------------
+def build_ex_distress_table(path: str, threshold: float = DISTRESS_OAS_THRESHOLD) -> pd.DataFrame:
+    df = _load_index(path)
+    dist = _distressed_tickers(df, threshold)
+    total_fv = df["Face Value_LOC"].sum()
+    rows = []
+    for label, g in [("Full Index", df),
+                     (f"Ex-Distressed (issuer OAS < {threshold:,.0f}bps)", df[~df["Ticker"].isin(dist)]),
+                     (f"Distressed Only (issuer OAS >= {threshold:,.0f}bps)", df[df["Ticker"].isin(dist)])]:
+        if g.empty:
+            continue
+        r = {
+            "Universe": label,
+            "N_Issuers": g["Ticker"].nunique(),
+            "N_Bonds": len(g),
+            "Total_FaceValue": g["Face Value_LOC"].sum(),
+            "Pct_of_Index": 100 * g["Face Value_LOC"].sum() / total_fv,
+            "Wavg_Price": _wavg_mv(g, "Price"),
+        }
+        r.update(_spread_row(g))
+        r["Wavg_YTW"] = _wavg_mv(g, "Yield to Worst (s.a.)")
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
+# --- NEW: Spread change by rating bucket (BB / B / CCC) ---------------------
+def build_rating_spread_change_table(path: str, buckets=("BB", "B", "CCC")) -> pd.DataFrame:
+    df = _load_index(path)
+    df["Bucket"] = df["Rating"].map(RATING_BUCKET)
+    rows = []
+    for b in buckets:
+        g = df[df["Bucket"] == b]
+        if g.empty:
+            continue
+        r = {"Rating Bucket": b, "N_Bonds": len(g), "Total_FaceValue": g["Face Value_LOC"].sum()}
+        r.update(_spread_row(g))
+        rows.append(r)
+    r = {"Rating Bucket": "Full Index", "N_Bonds": len(df), "Total_FaceValue": df["Face Value_LOC"].sum()}
+    r.update(_spread_row(df))
+    rows.append(r)
+    return pd.DataFrame(rows)
+
+
+# --- NEW: Worst issuers by OAS MTD change ------------------------------------
+def build_issuer_spread_change_table(path: str, top_n: int = 5) -> pd.DataFrame:
+    df = _load_index(path)
+    rows = []
+    for ticker, g in df.groupby("Ticker"):
+        chg = _mv_chg(g)
+        if pd.isna(chg):
+            continue
+        r = {
+            "Ticker": ticker,
+            "Description": g["Description"].mode().iat[0],
+            "Sector": g["Industry Lvl 3 Desc"].mode().iat[0],
+            "Worst_Rating": g.loc[g["rating_rank"].idxmax(), "Rating"],
+            "Total_FaceValue": g["Face Value_LOC"].sum(),
+        }
+        r.update(_spread_row(g))
+        rows.append(r)
+    t = pd.DataFrame(rows).sort_values("OAS_MTD_Chg_bps", ascending=False)
+    return t.head(top_n).reset_index(drop=True)
+
+
+# --- NEW: Sector spread change -----------------------------------------------
+def build_sector_spread_change_table(path: str) -> pd.DataFrame:
+    df = _load_index(path)
+    rows = []
+    for sector, g in df.groupby("Industry Lvl 3 Desc"):
+        r = {"Sector": sector, "N_Issuers": g["Ticker"].nunique(), "Total_FaceValue": g["Face Value_LOC"].sum()}
+        r.update(_spread_row(g))
+        rows.append(r)
+    t = pd.DataFrame(rows).dropna(subset=["OAS_MTD_Chg_bps"])  # drops e.g. the CASH line (no spread)
+    return t.sort_values("OAS_MTD_Chg_bps", ascending=False).reset_index(drop=True)
+
+
+# --- NEW: Monthly maturity wall by rating bucket, next N months --------------
+def build_monthly_maturity_wall_by_bucket(path: str, months: int = 36, buckets=("BB", "B", "CCC")) -> pd.DataFrame:
+    df = _load_index(path)
+    df["Bucket"] = df["Rating"].map(RATING_BUCKET)
+    df["Maturity Date"] = pd.to_datetime(df["Maturity Date"])
+    start = _index_as_of_date(path).to_period("M")
+    periods = pd.period_range(start, periods=months, freq="M")
+    df["Mat_Month"] = df["Maturity Date"].dt.to_period("M")
+    sub = df[df["Mat_Month"].isin(periods) & df["Bucket"].isin(buckets)]
+    piv = (sub.pivot_table(index="Mat_Month", columns="Bucket", values="Face Value_LOC", aggfunc="sum")
+              .reindex(index=periods, columns=list(buckets)).fillna(0.0))
+    piv["Total"] = piv[list(buckets)].sum(axis=1)
+    piv.index = [p.strftime("%b-%y") for p in piv.index]
+    return piv.rename_axis("Month").reset_index()
 
 
 def build_rating_bucket_table(path: str) -> pd.DataFrame:
@@ -382,6 +534,8 @@ DATA_FONT = Font(name=FONT_NAME, size=9)
 BAND_FILL = PatternFill("solid", fgColor="EAF0FB")
 THIN_BOTTOM = Border(bottom=Side(style="thin", color="BFBFBF"))
 
+CHG_FMT = "+#,##0.0;-#,##0.0;0.0"  # signed bps for spread changes
+
 CENTER = Alignment(horizontal="center", vertical="center")
 LEFT = Alignment(horizontal="left", vertical="center")
 
@@ -464,7 +618,7 @@ def write_summary_block(ws, summary: dict, start_row, start_col, title, value_fo
             vcell.number_format = value_formats[label]
         row += 1
 
-    ws.column_dimensions[get_column_letter(start_col)].width = 36
+    ws.column_dimensions[get_column_letter(start_col)].width = 40
     ws.column_dimensions[get_column_letter(start_col + 1)].width = 22
 
     return {"end_row": row}
@@ -479,7 +633,7 @@ def _rotate_labels(axis, angle_deg=-45, size=800):
 
 
 def add_bar_chart(ws, anchor, title, y_title, cat_col, val_col, min_row, max_row, start_col,
-                   height=9, width=17, num_fmt="#,##0", rotate_labels=True):
+                   height=9, width=17, num_fmt="#,##0", rotate_labels=True, labels_low=False):
     chart = BarChart()
     chart.type = "col"
     chart.style = 10
@@ -507,9 +661,41 @@ def add_bar_chart(ws, anchor, title, y_title, cat_col, val_col, min_row, max_row
     chart.x_axis.delete = False
     chart.y_axis.delete = False
 
+    if labels_low:  # keep category labels at the bottom when bars go negative
+        chart.x_axis.tickLblPos = "low"
+
     if rotate_labels:
         _rotate_labels(chart.x_axis)
 
+    ws.add_chart(chart, anchor)
+
+
+def add_stacked_bar_chart(ws, anchor, title, y_title, cat_col, first_val_col, n_series, min_row, max_row,
+                          start_col, height=11, width=30, colors=None):
+    chart = BarChart()
+    chart.type = "col"
+    chart.grouping = "stacked"
+    chart.overlap = 100
+    chart.gapWidth = 30
+    chart.style = 10
+    chart.title = title
+    chart.y_axis.title = y_title
+    chart.x_axis.title = None
+    chart.height = height
+    chart.width = width
+    for k in range(n_series):
+        vals = Reference(ws, min_col=start_col + first_val_col + k, min_row=min_row - 1, max_row=max_row)
+        chart.add_data(vals, titles_from_data=True)
+    chart.set_categories(Reference(ws, min_col=start_col + cat_col, min_row=min_row, max_row=max_row))
+    if colors:
+        for s, col in zip(chart.series, colors):
+            s.graphicalProperties.solidFill = col
+            s.graphicalProperties.line.solidFill = col
+    chart.legend.position = "b"
+    chart.x_axis.delete = False
+    chart.y_axis.delete = False
+    chart.y_axis.numFmt = "#,##0"
+    _rotate_labels(chart.x_axis, angle_deg=-90, size=700)
     ws.add_chart(chart, anchor)
 
 
@@ -598,11 +784,29 @@ def build_index_sheet(wb, sheet_name, index_path, region_label, include_country_
         "Total Face Value ($mm)": "#,##0",
         "Wtd Avg Price": "0.00",
         "Wtd Avg OAS (bps)": "#,##0",
+        "OAS MTD Change (bps)": "+#,##0.0;-#,##0.0;0.0",
+        "Wtd Avg OAS ex-Distressed Issuers (bps)": "#,##0",
+        "OAS MTD Change ex-Distressed (bps)": "+#,##0.0;-#,##0.0;0.0",
         "Wtd Avg Yield to Worst": "0.0%",
         "Wtd Avg Effective Duration (yrs)": "0.00",
     }
     sinfo = write_summary_block(ws, summary, row, LEFT_COL, f"{region_label} Index Summary", value_formats=summary_fmt)
-    row = sinfo["end_row"] + 3
+    row = sinfo["end_row"] + 2
+
+    # --- NEW: Index spread — full vs ex-distressed issuers ---
+    ex_tbl = build_ex_distress_table(index_path)
+    fmt_ex = {"Total_FaceValue": "#,##0", "Pct_of_Index": "0.0%", "Wavg_Price": "0.00", "Wavg_OAS": "#,##0",
+              "Wavg_OAS_PrevMonthEnd": "#,##0", "OAS_MTD_Chg_bps": CHG_FMT, "Wavg_YTW": "0.0%"}
+    widths_ex = {"Universe": 36, "N_Issuers": 11, "N_Bonds": 10, "Total_FaceValue": 15, "Pct_of_Index": 13,
+                 "Wavg_Price": 11, "Wavg_OAS": 11, "Wavg_OAS_PrevMonthEnd": 16, "OAS_MTD_Chg_bps": 14, "Wavg_YTW": 11}
+    info_ex = write_section(
+        ws, ex_tbl, row, LEFT_COL,
+        "Index Spread — Full vs Ex-Distressed Issuers",
+        f"Distressed issuer = issuer MV-wtd OAS >= {DISTRESS_OAS_THRESHOLD:,}bps (all its bonds removed) | "
+        "OAS, change, price, YTW all mkt-value-wtd",
+        fmt_ex, pct_cols={"Pct_of_Index", "Wavg_YTW"}, col_widths=widths_ex,
+    )
+    row = info_ex["end_row"] + 3
 
     # --- Rating bucket distribution + chart ---
     rating_buckets = build_rating_bucket_table(index_path)
@@ -623,6 +827,27 @@ def build_index_sheet(wb, sheet_name, index_path, region_label, include_country_
         height=10, width=16, num_fmt="#,##0", rotate_labels=False,
     )
     row = max(info_rb["end_row"], row + 22) + 3
+
+    # --- NEW: Spread change by rating bucket + chart ---
+    rb_chg = build_rating_spread_change_table(index_path)
+    fmt_rc = {"Total_FaceValue": "#,##0", "Wavg_OAS": "#,##0", "Wavg_OAS_PrevMonthEnd": "#,##0",
+              "OAS_MTD_Chg_bps": CHG_FMT}
+    widths_rc = {"Rating Bucket": 16, "N_Bonds": 10, "Total_FaceValue": 15, "Wavg_OAS": 11,
+                 "Wavg_OAS_PrevMonthEnd": 16, "OAS_MTD_Chg_bps": 14}
+    info_rc = write_section(
+        ws, rb_chg, row, LEFT_COL,
+        "Spread Change by Rating Bucket (MTD)",
+        "Bucket OAS change = mkt-value-wtd avg of bond 'OAS MTD Change' | Prev month-end = current OAS - change | New issues w/o MTD excluded",
+        fmt_rc, pct_cols=set(), col_widths=widths_rc,
+    )
+    add_bar_chart(
+        ws, f"{get_column_letter(CHART_COL)}{row}",
+        "OAS MTD Change by Rating Bucket (bps)", "bps",
+        list(rb_chg.columns).index("Rating Bucket"), list(rb_chg.columns).index("OAS_MTD_Chg_bps"),
+        info_rc["first_data_row"], info_rc["last_data_row"], LEFT_COL,
+        height=9, width=14, num_fmt="0.0", rotate_labels=False, labels_low=True,
+    )
+    row = max(info_rc["end_row"], row + 19) + 3
 
     # --- Issuer distress ranking + chart ---
     distress = build_distress_table(index_path, top_n=10)
@@ -645,6 +870,27 @@ def build_index_sheet(wb, sheet_name, index_path, region_label, include_country_
         height=10, width=18, num_fmt="0.00", rotate_labels=False,
     )
     row = max(info2["end_row"], row + 22) + 3
+
+    # --- NEW: Top 5 issuers by spread widening (MTD) + chart ---
+    iss_chg = build_issuer_spread_change_table(index_path, top_n=5)
+    fmt_ic = {"Total_FaceValue": "#,##0", "Wavg_OAS": "#,##0", "Wavg_OAS_PrevMonthEnd": "#,##0",
+              "OAS_MTD_Chg_bps": CHG_FMT}
+    widths_ic = {"Ticker": 10, "Description": 42, "Sector": 16, "Worst_Rating": 11, "Total_FaceValue": 15,
+                 "Wavg_OAS": 11, "Wavg_OAS_PrevMonthEnd": 16, "OAS_MTD_Chg_bps": 14}
+    info_ic = write_section(
+        ws, iss_chg, row, LEFT_COL,
+        "Top 5 Issuers — Largest Spread Widening (MTD)",
+        "Issuer OAS change = mkt-value-wtd avg of its bonds' 'OAS MTD Change' | Ranked widest first",
+        fmt_ic, pct_cols=set(), col_widths=widths_ic,
+    )
+    add_bar_chart(
+        ws, f"{get_column_letter(CHART_COL)}{row}",
+        "Top 5 Issuer Spread Widening, MTD (bps)", "bps",
+        list(iss_chg.columns).index("Ticker"), list(iss_chg.columns).index("OAS_MTD_Chg_bps"),
+        info_ic["first_data_row"], info_ic["last_data_row"], LEFT_COL,
+        height=9, width=14, num_fmt="#,##0", rotate_labels=False,
+    )
+    row = max(info_ic["end_row"], row + 19) + 3
 
     # --- Sector exposure & CCC concentration + chart ---
     sector = build_sector_table(index_path)
@@ -709,6 +955,27 @@ def build_index_sheet(wb, sheet_name, index_path, region_label, include_country_
         height=12, width=26, num_fmt="#,##0",
     )
     row = max(info_sec["end_row"], row + 26) + 3
+
+    # --- NEW: Sector spread change (MTD) + chart ---
+    sec_chg = build_sector_spread_change_table(index_path)
+    fmt_sc = {"Total_FaceValue": "#,##0", "Wavg_OAS": "#,##0", "Wavg_OAS_PrevMonthEnd": "#,##0",
+              "OAS_MTD_Chg_bps": CHG_FMT}
+    widths_sc = {"Sector": 24, "N_Issuers": 11, "Total_FaceValue": 15, "Wavg_OAS": 11,
+                 "Wavg_OAS_PrevMonthEnd": 16, "OAS_MTD_Chg_bps": 14}
+    info_sc = write_section(
+        ws, sec_chg, row, LEFT_COL,
+        "Sector Spread Change (MTD)",
+        "Sector OAS change = mkt-value-wtd avg of bond 'OAS MTD Change' | Grouped by Industry Lvl 3 | Sorted widest to tightest",
+        fmt_sc, pct_cols=set(), col_widths=widths_sc,
+    )
+    add_bar_chart(
+        ws, f"{get_column_letter(CHART_COL)}{row}",
+        "Sector OAS MTD Change (bps)", "bps",
+        list(sec_chg.columns).index("Sector"), list(sec_chg.columns).index("OAS_MTD_Chg_bps"),
+        info_sc["first_data_row"], info_sc["last_data_row"], LEFT_COL,
+        height=12, width=26, num_fmt="0.0", labels_low=True,
+    )
+    row = max(info_sc["end_row"], row + 26) + 3
 
     # --- Country exposure + chart (optional) ---
     if include_country_table:
@@ -782,6 +1049,25 @@ def build_index_sheet(wb, sheet_name, index_path, region_label, include_country_
         "Face Value Maturing, by Year — Full Index ($mm)", "$mm",
         cat_idx, val_idx, info6["first_data_row"], info6["last_data_row"], LEFT_COL,
         height=11, width=22, num_fmt="#,##0", rotate_labels=False,
+    )
+    row = max(info6["end_row"], row + 24) + 3
+
+    # --- NEW: Monthly maturity wall by rating bucket, next 36 months ---
+    mw_b = build_monthly_maturity_wall_by_bucket(index_path, months=36)
+    as_of = _index_as_of_date(index_path)
+    fmt_mb = {c: "#,##0" for c in ["BB", "B", "CCC", "Total"]}
+    widths_mb = {"Month": 12, "BB": 12, "B": 12, "CCC": 12, "Total": 12}
+    info_mb = write_section(
+        ws, mw_b, row, LEFT_COL,
+        "Maturity Wall by Rating Bucket — Next 36 Months (Monthly)",
+        f"Face value maturing per calendar month, from {as_of.strftime('%b-%y')} (index as-of month) | BB / B / CCC only | Chronological",
+        fmt_mb, pct_cols=set(), col_widths=widths_mb,
+    )
+    add_stacked_bar_chart(
+        ws, f"{get_column_letter(CHART_COL)}{row}",
+        "Face Value Maturing by Month — BB / B / CCC ($mm)", "$mm",
+        0, 1, 3, info_mb["first_data_row"], info_mb["last_data_row"], LEFT_COL,
+        height=12, width=30, colors=["1F4E78", "5B9BD5", "C00000"],
     )
 
     return {"fv_oas": _wavg(_load_index(index_path), "OAS"), "mv_oas": _wavg_mv(_load_index(index_path), "OAS")}
@@ -935,6 +1221,32 @@ def write_methodology_sheet(ws, us_index_path, us_default_path, eur_index_path, 
              "face value maturing that year, and that year's face value as a % of the whole index's total face "
              "value. This is the only table on the sheet sorted CHRONOLOGICALLY (by year, ascending) rather than "
              "by size — a maturity timeline only makes sense read in calendar order.", r)
+    r += 1
+
+    r = heading("Spread-change & ex-distressed sections (added)", r)
+    r = para("All spread changes use the bond-level 'OAS MTD Change' column (bps change since the prior month-end, "
+             "as reported in the index file) and aggregate it with MARKET-VALUE weights ('% Mkt Value'): "
+             "group change = sum(w_i x dOAS_i) / sum(w_i). Excluded from change calculations (weights re-normalised): "
+             "(a) bonds with no MTD change (new issues that entered the index this month) and (b) bonds whose "
+             "implied prior month-end OAS (OAS - change) is <= 0 — these are priced to a call/tender or carry a "
+             "bad prior print (e.g. a bond going from 0bps to 346bps with a positive excess return), so their "
+             "'change' is not a credit move. They remain in all level (current OAS) figures. 'Prev "
+             "Month-End OAS' = MV-wtd current OAS minus the MV-wtd change, so Current - Prev = Change exactly. Note the change horizon is month-to-date as of each file's as-of date (e.g. only a "
+             "few days for a file dated early in the month).", r)
+    r = para(f"Index Summary additions / Index Spread — Full vs Ex-Distressed — a 'distressed issuer' is any "
+             f"issuer whose market-value-weighted OAS across its bonds is >= {DISTRESS_OAS_THRESHOLD:,}bps; ALL "
+             "of that issuer's bonds are removed to form the ex-distressed universe. The table shows the full "
+             "index, the ex-distressed index and the distressed bucket alone, each with MV-wtd OAS, MTD change, "
+             "price and YTW.", r)
+    r = para("Spread Change by Rating Bucket — BB / B / CCC (CCC = CCC1-CCC3; CC/C/D are not included), plus the "
+             "full index for reference.", r)
+    r = para("Top 5 Issuers — Largest Spread Widening — issuer change = MV-wtd average of its bonds' OAS MTD "
+             "change; issuers ranked widest first and the top 5 kept.", r)
+    r = para("Sector Spread Change — grouped by 'Industry Lvl 3 Desc', MV-wtd OAS MTD change, sorted widest to "
+             "tightest.", r)
+    r = para("Maturity Wall by Rating Bucket — Next 36 Months — face value (Face Value_LOC) of BB, B and CCC "
+             "bonds maturing in each calendar month, starting with the index as-of month and running 36 months. "
+             "Months with no maturities show 0. Stated maturity only (calls are not modelled).", r)
     r += 1
 
     r = heading("'US default' / 'EUR default' sheets — sections", r)
