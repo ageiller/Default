@@ -1,0 +1,1220 @@
+#!/usr/bin/env python3
+"""
+AI bond tracker — market-value-weighted spread tracking of a list of issuers
+against one or more ICE BofA index exports (e.g. H0A0 US HY, C0A0 US IG).
+
+Quick start
+-----------
+1. Edit the SETTINGS block below (FOLDER + the three file names).
+2. Run:  python ai_bond_tracker.py          (or press Run in Spyder / Jupyter)
+   The Excel + PDF report are written into FOLDER.
+
+   To use another folder without editing the file:
+       python ai_bond_tracker.py --folder "/path/to/folder"
+
+Advanced usage (explicit files)
+-------------------------------
+    python ai_bond_tracker.py --index US_Index.xlsx --issuers AI_issuers.xlsx
+    python ai_bond_tracker.py --index US_Index.xlsx US_IG_Index.xlsx --issuers AI_issuers.xlsx
+    python ai_bond_tracker.py --index US_Index.xlsx --prev US_Index_prev.xlsx --issuers AI_issuers.xlsx --rank-by prev
+
+Inputs
+------
+--index    One or more ICE index exports (.xlsx/.csv). Layout as the ICE constituent download:
+           a title row ("H0A0 for 08/04/2026"), then a header row with at least
+           Cusip, Description, Ticker, Rating, Face Value_LOC, Price, OAS.
+           Optional columns used if present: Accrued Interest, OAS MTD Change, Maturity Date,
+           Par Wtd Coupon, Yield to Worst (s.a.), Effective Duration, Industry Lvl 3/4 Desc,
+           Subordination Type.
+--prev     Optional: older export(s) of the same index(es). Adds the spread change between the
+           two dates, bond by bond (matched on CUSIP).
+--issuers  Excel/CSV list of issuers. One row per issuer OR per bond. Every sheet with an
+           Issuer/Ticker/CUSIP column is read (e.g. an 'IG' sheet and an 'HY' sheet). Recognised columns
+           (case-insensitive, any order — only one of Issuer/Ticker/CUSIP is required):
+             Issuer            display name (rows with the same Issuer are grouped)
+             Ticker            bond ticker (matched to the index Ticker column)
+             CUSIP             8 or 9 chars for a bond, or 6 chars for the issuer code
+             Subsector         your own classification (e.g. Neocloud, Hyperscaler)
+             Spread at issue   bp, for a specific bond (needs CUSIP) -> change since issue
+             Pricing date      optional, for information
+--rank-by  issue | prev | mtd | oas   (default: issue if spreads at issue are given,
+           else prev if --prev is given, else mtd)
+--out      Output .xlsx (default: AI_bond_tracker_<index date>.xlsx)
+
+Matching
+--------
+An issuer's index bonds are every index bond whose CUSIP-6 (issuer code) is one of the
+issuer's CUSIP-6s, or whose index ticker is one of the issuer's tickers. Index tickers of
+bonds matched by CUSIP are added automatically (so 'SEI' on your list also picks up ICE's
+'SOILIN'). Name matching (Issuer contained in index Description) is used only when an
+issuer has no CUSIP/ticker hit, and is flagged in the output.
+
+Weighting
+---------
+Market value = Face Value_LOC x (Price + Accrued Interest) / 100. All issuer and bucket
+spreads/changes are MV-weighted over the bonds that have the relevant data.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+# =============================================================================================
+# SETTINGS — edit these
+# =============================================================================================
+FOLDER = r"/Users/antoine/Documents/AI project/Default"   # folder holding the 3 input files
+IG_FILE = "US_IG.xlsx"            # ICE C0A0 export (US IG)
+HY_FILE = "US_Index.xlsx"         # ICE H0A0 export (US HY)
+ISSUERS_FILE = "AI_issuers.xlsx"  # AI issuer list, one sheet 'IG' and one sheet 'HY'
+PREV_FILES = []                   # optional: older exports in FOLDER for "Δ vs prev", e.g. ["US_IG_prev.xlsx"]
+OUTPUT_FOLDER = None              # None = write the report into FOLDER
+# =============================================================================================
+
+# --------------------------------------------------------------------------- index loading
+INDEX_COLS = {
+    "cusip": ["cusip"],
+    "isin": ["isin number", "isin"],
+    "description": ["description"],
+    "ticker": ["ticker"],
+    "coupon": ["par wtd coupon", "coupon"],
+    "maturity": ["maturity date", "maturity"],
+    "rating": ["rating"],
+    "currency": ["iso currency code"],
+    "ind3": ["industry lvl 3 desc"],
+    "ind4": ["industry lvl 4 desc"],
+    "face": ["face value_loc", "face value", "par value"],
+    "price": ["price"],
+    "accrued": ["accrued interest"],
+    "pct_mv": ["% mkt value"],
+    "oas": ["oas"],
+    "oas_mtd": ["oas mtd change"],
+    "ytw": ["yield to worst (s.a.)", "yield to worst"],
+    "dur": ["effective duration"],
+    "seniority": ["subordination type"],
+}
+REQUIRED = ["cusip", "description", "ticker", "face", "price", "oas"]
+
+
+def _norm(s) -> str:
+    return re.sub(r"\s+", " ", str(s)).strip().lower()
+
+
+def _read_any(path: Path, header=None) -> pd.DataFrame:
+    if path.suffix.lower() == ".csv":
+        return pd.read_csv(path, header=header)
+    return pd.read_excel(path, header=header)
+
+
+def load_index(path: Path) -> tuple[pd.DataFrame, str, str]:
+    raw = _read_any(path, header=None)
+    # header row = first row containing a 'Cusip' cell
+    hdr_row = None
+    for i in range(min(15, len(raw))):
+        if any(_norm(v) == "cusip" for v in raw.iloc[i].values):
+            hdr_row = i
+            break
+    if hdr_row is None:
+        sys.exit(f"[{path.name}] could not find a header row with a 'Cusip' column")
+    title = " ".join(str(v) for v in raw.iloc[:hdr_row].values.ravel() if pd.notna(v)).strip()
+    code = (re.search(r"\b([A-Z][0-9A-Z]{3})\b", title) or [None, path.stem])[1]
+    m = re.search(r"(\d{1,2}/\d{1,2}/\d{4})", title)
+    asof = datetime.strptime(m.group(1), "%m/%d/%Y").strftime("%Y-%m-%d") if m else "n/a"
+
+    df = raw.iloc[hdr_row + 1:].copy()
+    df.columns = [_norm(c) for c in raw.iloc[hdr_row].values]
+    out = pd.DataFrame(index=df.index)
+    for key, names in INDEX_COLS.items():
+        col = next((n for n in names if n in df.columns), None)
+        out[key] = df[col] if col else np.nan
+    missing = [k for k in REQUIRED if out[k].isna().all()]
+    if missing:
+        sys.exit(f"[{path.name}] missing required columns: {missing}")
+    out = out.dropna(subset=["cusip"])
+    out = out[out["description"].astype(str).str.strip().str.upper() != "CASH"]
+    out["cusip"] = out["cusip"].astype(str).str.strip().str.upper()
+    out["cusip8"] = out["cusip"].str[:8]
+    out["cusip6"] = out["cusip"].str[:6]
+    out["ticker"] = out["ticker"].astype(str).str.strip().str.upper()
+    for c in ["coupon", "face", "price", "accrued", "pct_mv", "oas", "oas_mtd", "ytw", "dur"]:
+        out[c] = pd.to_numeric(out[c], errors="coerce")
+    out["maturity"] = pd.to_datetime(out["maturity"], errors="coerce")
+    out = out[out["price"].notna() & out["face"].notna()]
+    out["mv"] = out["face"] * (out["price"] + out["accrued"].fillna(0)) / 100
+    out["index"] = code
+    out["index_date"] = asof
+    print(f"  loaded {path.name}: {code} as of {asof}, {len(out):,} bonds")
+    return out.reset_index(drop=True), code, asof
+
+
+def load_indices(paths: list[Path]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return (full, unique). full = every index kept whole (used for index / ex-AI stats);
+    unique = one row per bond, a bond in several files taken from the most recent one (used for the basket)."""
+    frames = [load_index(p)[0] for p in paths]
+    full = pd.concat(frames, ignore_index=True)
+    if full["pct_mv"].isna().all():
+        full["pct_mv"] = full.groupby("index")["mv"].transform(lambda s: 100 * s / s.sum())
+    uniq = full.sort_values("index_date", ascending=False, kind="stable")
+    dup = uniq.duplicated("cusip8", keep="first")
+    if dup.any():
+        print(f"  note: {dup.sum()} bonds are in more than one index file (e.g. rising stars) — "
+              f"the basket uses the most recent file; each index stays complete")
+    uniq = uniq[~dup].reset_index(drop=True)
+    return full, uniq
+
+
+# --------------------------------------------------------------------------- issuer list
+LIST_COLS = {
+    "issuer": ["issuer", "issuer name", "name", "company"],
+    "ticker": ["ticker", "bond ticker"],
+    "cusip": ["cusip", "cusip-9", "cusip9", "cusip-6", "cusip6"],
+    "subsector": ["subsector", "sub-sector", "sector", "category", "bucket"],
+    "spread_issue": ["spread at issue", "spread at issue (bp)", "issue spread", "spread", "new issue spread"],
+    "pricing_date": ["pricing date", "issue date", "date"],
+}
+
+
+def load_issuer_list(path: Path) -> pd.DataFrame:
+    # every sheet that has an Issuer / Ticker / CUSIP column is read (e.g. one 'IG' and one 'HY' sheet)
+    if path.suffix.lower() == ".csv":
+        sheets = {"csv": pd.read_csv(path)}
+    else:
+        sheets = pd.read_excel(path, sheet_name=None, header=0)
+    parts = []
+    for name, df in sheets.items():
+        df.columns = [_norm(c) for c in df.columns]
+        if not any(n in df.columns for k in ("issuer", "ticker", "cusip") for n in LIST_COLS[k]):
+            continue
+        o = pd.DataFrame(index=df.index)
+        for key, names in LIST_COLS.items():
+            col = next((n for n in names if n in df.columns), None)
+            o[key] = df[col] if col else np.nan
+        o["sheet"] = name
+        parts.append(o)
+    if not parts:
+        sys.exit("issuer list needs at least one of: Issuer, Ticker, CUSIP")
+    out = pd.concat(parts, ignore_index=True)
+    if out[["issuer", "ticker", "cusip"]].isna().all().all():
+        sys.exit("issuer list needs at least one of: Issuer, Ticker, CUSIP")
+    out = out.dropna(how="all", subset=["issuer", "ticker", "cusip"])
+    for c in ["issuer", "ticker", "cusip", "subsector"]:
+        out[c] = out[c].where(out[c].isna(), out[c].astype(str).str.strip())
+    out["ticker"] = out["ticker"].str.upper()
+    out["cusip"] = out["cusip"].str.upper()
+    out["spread_issue"] = pd.to_numeric(out["spread_issue"], errors="coerce")
+    out["pricing_date"] = pd.to_datetime(out["pricing_date"], errors="coerce")
+    out["group"] = out["issuer"].fillna(out["ticker"]).fillna(out["cusip"])
+    per = ", ".join(f"{k}: {v}" for k, v in out["sheet"].value_counts(sort=False).items())
+    print(f"  loaded {path.name}: {len(out)} rows ({per}), {out['group'].nunique()} issuers")
+    return out.reset_index(drop=True)
+
+
+# --------------------------------------------------------------------------- matching
+def match_issuers(idx: pd.DataFrame, lst: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return (bonds, issuer_meta). bonds = index bonds of listed issuers with an 'Issuer' column."""
+    by_c8 = idx.set_index("cusip8")
+    rows, meta = [], []
+    for grp, g in lst.groupby("group", sort=False):
+        c6 = set(g["cusip"].dropna().str[:6])
+        c8 = set(c for c in g["cusip"].dropna() if len(c) >= 8)
+        c8 = {c[:8] for c in c8}
+        tick = set(g["ticker"].dropna())
+        # learn the index ticker(s) of bonds matched by CUSIP
+        learned = set(by_c8.loc[by_c8.index.intersection(list(c8)), "ticker"])
+        tick_all = tick | learned
+        mask = idx["cusip6"].isin(c6) | idx["ticker"].isin(tick_all)
+        how = []
+        if idx["cusip6"].isin(c6).any():
+            how.append("CUSIP")
+        if idx["ticker"].isin(tick_all).any():
+            how.append("ticker")
+        if not mask.any() and isinstance(grp, str) and len(grp) >= 4:
+            mask = idx["description"].str.contains(re.escape(grp), case=False, na=False)
+            if mask.any():
+                how.append("NAME (check)")
+        sub = g["subsector"].dropna()
+        meta.append({
+            "Issuer": grp,
+            "List tickers": ", ".join(sorted(tick)) or "",
+            "Index tickers": ", ".join(sorted(set(idx.loc[mask, "ticker"]))),
+            "Subsector": sub.iloc[0] if len(sub) else "",
+            "Matched on": " + ".join(how) if how else "NOT FOUND",
+        })
+        b = idx[mask].copy()
+        b["Issuer"] = grp
+        b["Subsector"] = sub.iloc[0] if len(sub) else ""
+        rows.append(b)
+    bonds = pd.concat(rows, ignore_index=True) if rows else idx.iloc[0:0].assign(Issuer=None, Subsector=None)
+    # a bond claimed by two issuers (shared ticker) -> keep the first
+    bonds = bonds.drop_duplicates("cusip8", keep="first")
+
+    # bond-level info from the list (spread at issue, pricing date)
+    bl = lst.dropna(subset=["cusip"]).copy()
+    bl = bl[bl["cusip"].str.len() >= 8]
+    bl["cusip8"] = bl["cusip"].str[:8]
+    bl = bl.drop_duplicates("cusip8")[["cusip8", "spread_issue", "pricing_date"]]
+    bonds = bonds.merge(bl, on="cusip8", how="left")
+    bonds["on_list"] = bonds["cusip8"].isin(set(bl["cusip8"]))
+    return bonds, pd.DataFrame(meta)
+
+
+def listed_bonds_not_in_index(idx: pd.DataFrame, lst: pd.DataFrame) -> pd.DataFrame:
+    bl = lst.dropna(subset=["cusip"]).copy()
+    bl = bl[bl["cusip"].str.len() >= 8]
+    miss = bl[~bl["cusip"].str[:8].isin(set(idx["cusip8"]))]
+    return miss[["group", "ticker", "cusip", "subsector", "spread_issue", "pricing_date"]].rename(
+        columns={"group": "Issuer", "ticker": "Ticker", "cusip": "CUSIP", "subsector": "Subsector",
+                 "spread_issue": "Spread at issue (bp)", "pricing_date": "Pricing date"})
+
+
+# --------------------------------------------------------------------------- analytics
+def wavg(values: pd.Series, weights: pd.Series) -> float:
+    m = values.notna() & weights.notna() & (weights > 0)
+    return float((values[m] * weights[m]).sum() / weights[m].sum()) if m.any() else np.nan
+
+
+def aggregate(b: pd.DataFrame) -> dict:
+    iss = b["on_list"] & b["spread_issue"].notna() & b["oas"].notna()
+    return {
+        "# bonds": len(b),
+        "MV ($mn)": b["mv"].sum(),
+        "OAS (bp)": wavg(b["oas"], b["mv"]),
+        "OAS MTD chg (bp)": wavg(b["oas_mtd"], b["mv"]),
+        "Δ vs prev (bp)": wavg(b["d_prev"], b["mv"]) if "d_prev" in b else np.nan,
+        "# bonds w/ issue spread": int(iss.sum()),
+        "Spread at issue (bp)": wavg(b.loc[iss, "spread_issue"], b.loc[iss, "mv"]),
+        "OAS of those bonds (bp)": wavg(b.loc[iss, "oas"], b.loc[iss, "mv"]),
+        "Δ since issue (bp)": wavg(b.loc[iss, "d_issue"], b.loc[iss, "mv"]),
+        "Eff. duration": wavg(b["dur"], b["mv"]),
+        "MV × Dur ($mn·yr)": float((b["mv"] * b["dur"]).sum(min_count=1)) if len(b) else np.nan,
+        "YTW (%)": wavg(b["ytw"], b["mv"]),
+    }
+
+
+MAT_BUCKETS = [(0, 3, "0-3y"), (3, 5, "3-5y"), (5, 7, "5-7y"), (7, 10, "7-10y"), (10, 999, "10y+")]
+
+
+def asset_class(index_code, rating):
+    """IG / HY from the index the bond sits in (ICE C*** = IG, H*** = HY), else from its rating."""
+    code = str(index_code).upper()
+    if code.startswith("C"):
+        return "IG"
+    if code.startswith("H"):
+        return "HY"
+    r = str(rating).upper()
+    return "IG" if re.match(r"^(AAA|AA|A|BBB)(?![A-Z])", r) else "HY"
+
+
+def add_buckets(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["class"] = [asset_class(i, r) for i, r in zip(df["index"], df["rating"])]
+    asof = pd.to_datetime(df["index_date"], errors="coerce")
+    df["ytm_years"] = (df["maturity"] - asof).dt.days / 365.25
+    df["mat_bucket"] = pd.cut(df["ytm_years"], bins=[b[0] for b in MAT_BUCKETS] + [MAT_BUCKETS[-1][1]],
+                              labels=[b[2] for b in MAT_BUCKETS], right=False).astype(object)
+    return df
+
+
+RANK_COL = {"issue": "Δ since issue (bp)", "prev": "Δ vs prev (bp)", "mtd": "OAS MTD chg (bp)", "oas": "OAS (bp)"}
+
+
+def build(bonds: pd.DataFrame, idx: pd.DataFrame, prev: pd.DataFrame | None, rank_by: str | None):
+    b = bonds.copy()
+    b["d_issue"] = b["oas"] - b["spread_issue"]
+    if prev is not None:
+        p = prev.set_index("cusip8")["oas"]
+        b["oas_prev"] = b["cusip8"].map(p)
+        b["d_prev"] = b["oas"] - b["oas_prev"]
+    if rank_by is None:
+        rank_by = "issue" if b["d_issue"].notna().any() else ("prev" if prev is not None else "mtd")
+    rcol = RANK_COL[rank_by]
+    # bond-level series behind the ranking metric (used for contribution weights)
+    metric = {"issue": b["d_issue"].where(b["on_list"]), "prev": b.get("d_prev"),
+              "mtd": b["oas_mtd"], "oas": b["oas"]}[rank_by]
+    b["_mv_rank"] = b["mv"].where(metric.notna() & b["mv"].notna(), 0.0)
+
+    total_mv_by_index = idx.groupby("index")["mv"].sum()
+
+    # issuers
+    recs = []
+    for name, g in b.groupby("Issuer", sort=False):
+        r = {"Issuer": name, "Subsector": g["Subsector"].iloc[0],
+             "Index": ", ".join(sorted(g["index"].unique())),
+             "Rating (most MV)": g.groupby("rating")["mv"].sum().idxmax() if g["rating"].notna().any() else ""}
+        r.update(aggregate(g))
+        r["_mv_rank"] = g["_mv_rank"].sum()
+        r["Class"] = ", ".join(sorted({asset_class(i_, r_) for i_, r_ in zip(g["index"], g["rating"])}))
+        # actual index weight: sum of the ICE '% Mkt Value' of the issuer's bonds (per index if several)
+        w_ = g.groupby("index")["pct_mv"].sum() / 100
+        r["Weight in index"] = float(w_.sum())
+        recs.append(r)
+    iss = pd.DataFrame(recs)
+    # contribution to the basket figure of the ranking metric: weight = MV of the bonds that metric uses
+    iss = iss.drop(columns="_mv_rank")
+    def short(n):
+        n = str(n).split("/")[0].strip()
+        n = re.sub(r"\b(Inc|Corp|Corporation|LLC|Ltd|Co|Group|Holdings?|Platforms|Technologies|Investor|Property Owner I)\.?$", "", n).strip(" ,.")
+        n = re.sub(r"\b(Inc|Corp|LLC|Platforms|Technologies)\.?$", "", n).strip(" ,.")
+        n = re.sub(r"\s+I\s+Dc\S*$", "", n).replace(" Issuer", "")
+        n = n.replace("Space Exploration", "SpaceX").replace("Advanced Micro Devices", "AMD").replace(".com", "")
+        return n if len(n) <= 22 else n[:21] + "…"
+    iss.insert(1, "Short name", iss["Issuer"].map(short))
+    iss = iss.sort_values(rcol, ascending=False, na_position="last").reset_index(drop=True)
+    iss.insert(0, "Rank", np.where(iss[rcol].notna(), np.arange(1, len(iss) + 1), np.nan))
+
+    # ---------------- summary tables
+    RATING_ORDER = ["AAA", "AA", "A", "BBB", "BB", "B", "CCC", "CC", "C", "D", "NR"]
+    has_prev = prev is not None
+    DUR = "MV × Dur ($mn·yr)"
+
+    def rbucket(s):
+        return s.astype(str).str.upper().str.extract(r"^([A-Z]+)")[0].fillna("NR")
+
+    b = add_buckets(b)
+    b["rating_bucket"] = rbucket(b["rating"])
+
+    # index universe, one row per bond (latest file wins), with prev change, ex the AI bonds
+    ix = idx.copy()
+    ix["on_list"], ix["spread_issue"], ix["d_issue"] = False, np.nan, np.nan
+    if has_prev:
+        ix["d_prev"] = ix["oas"] - ix["cusip8"].map(prev.set_index("cusip8")["oas"])
+    ai = set(b["cusip8"])
+    ix_u = ix.sort_values("index_date", ascending=False, kind="stable").drop_duplicates("cusip8")
+    ex_u = add_buckets(ix_u[~ix_u["cusip8"].isin(ai)])
+    ex_u["rating_bucket"] = rbucket(ex_u["rating"])
+    ex_full = add_buckets(ix[~ix["cusip8"].isin(ai)])   # each index complete (class = the index it sits in)
+
+    basket_mv = b["mv"].sum()
+    basket_dur = (b["mv"] * b["dur"]).sum()
+
+    # 1. basket
+    a_ = aggregate(b)
+    kpi = {"Basket": "AI issuers (all listed)", "# issuers": b["Issuer"].nunique(), "# bonds": len(b),
+           "MV ($mn)": a_["MV ($mn)"], DUR: a_[DUR], "OAS (bp)": a_["OAS (bp)"],
+           "OAS MTD chg (bp)": a_["OAS MTD chg (bp)"]}
+    if has_prev:
+        kpi["Δ vs prev (bp)"] = a_["Δ vs prev (bp)"]
+    kpi.update({"Δ since issue (bp)": a_["Δ since issue (bp)"], "# bonds w/ issue spread": a_["# bonds w/ issue spread"],
+                "Eff. duration": a_["Eff. duration"], "YTW (%)": a_["YTW (%)"]})
+
+    # 2. AI vs index ex AI, one row per index
+    vs = []
+    for k, full in ix.groupby("index", sort=False):
+        aig, exg = full[full["cusip8"].isin(ai)], full[~full["cusip8"].isin(ai)]
+        A, E = aggregate(aig), aggregate(exg)
+        r = {"Index": asset_class(k, None), "As of": full["index_date"].iloc[0], "# AI bonds": len(aig),
+             "AI weight in index": aig["pct_mv"].sum() / 100, "AI " + DUR: A[DUR],
+             "AI OAS (bp)": A["OAS (bp)"], "Index ex AI OAS (bp)": E["OAS (bp)"],
+             "AI − ex AI (bp)": A["OAS (bp)"] - E["OAS (bp)"],
+             "AI MTD chg (bp)": A["OAS MTD chg (bp)"], "Ex AI MTD chg (bp)": E["OAS MTD chg (bp)"]}
+        if has_prev:
+            r.update({"AI Δ vs prev (bp)": A["Δ vs prev (bp)"], "Ex AI Δ vs prev (bp)": E["Δ vs prev (bp)"]})
+        r.update({"AI duration": A["Eff. duration"], "Ex AI duration": E["Eff. duration"]})
+        vs.append(r)
+
+    def stats_row(g, base_mv, base_dur, ex=None):
+        A = aggregate(g)
+        r = {"# issuers": g["Issuer"].nunique(), "# bonds": len(g), "MV ($mn)": A["MV ($mn)"],
+             "Weight in index": g["pct_mv"].sum() / 100,   # ICE '% Mkt Value' of these bonds in their index
+             DUR: A[DUR], "Share of MV × Dur": A[DUR] / base_dur if base_dur else np.nan}
+        if ex is not None:
+            E = aggregate(ex)
+            r.update({"AI OAS (bp)": A["OAS (bp)"], "Index ex AI OAS (bp)": E["OAS (bp)"],
+                      "AI − ex AI (bp)": A["OAS (bp)"] - E["OAS (bp)"]})
+        else:
+            r["OAS (bp)"] = A["OAS (bp)"]
+        r["OAS MTD chg (bp)"] = A["OAS MTD chg (bp)"]
+        if ex is not None:
+            r["Ex AI MTD chg (bp)"] = E["OAS MTD chg (bp)"]
+        if has_prev:
+            r["Δ vs prev (bp)"] = A["Δ vs prev (bp)"]
+        r.update({"Δ since issue (bp)": A["Δ since issue (bp)"],
+                  "# bonds w/ issue spread": A["# bonds w/ issue spread"], "Eff. duration": A["Eff. duration"]})
+        return r
+
+    # 3. rating, ordered AAA -> CCC (weight = ICE % of the index)
+    rt = []
+    for rk_ in RATING_ORDER:
+        g = b[b["rating_bucket"] == rk_]
+        if g.empty:
+            continue
+        r = {"Rating": rk_}
+        r.update(stats_row(g, basket_mv, basket_dur, ex_u[ex_u["rating_bucket"] == rk_]))
+        rt.append(r)
+
+    # 4. subsector within IG then HY (weight = ICE % of the index); only subsectors present in the class
+    ss = []
+    for cl in ["IG", "HY"]:
+        gc = b[b["class"] == cl]
+        if gc.empty:
+            continue
+        cmv, cdur = gc["mv"].sum(), (gc["mv"] * gc["dur"]).sum()
+        order = gc.groupby("Subsector", dropna=False)["mv"].sum().sort_values(ascending=False).index
+        for k in order:
+            g = gc[gc["Subsector"] == k] if pd.notna(k) else gc[gc["Subsector"].isna()]
+            r = {"Class": cl, "Subsector": k if pd.notna(k) and k != "" else "(blank)"}
+            r.update(stats_row(g, cmv, cdur))
+            ss.append(r)
+        r = {"Class": cl, "Subsector": f"Total {cl}"}
+        r.update(stats_row(gc, cmv, cdur))
+        ss.append(r)
+
+    # 5. maturity buckets within IG then HY, vs index ex AI of the same class and bucket
+    mt = []
+    for cl in ["IG", "HY"]:
+        gc = b[b["class"] == cl]
+        if gc.empty:
+            continue
+        cmv, cdur = gc["mv"].sum(), (gc["mv"] * gc["dur"]).sum()
+        exc = ex_full[ex_full["class"] == cl]
+        for _, _, lab in MAT_BUCKETS:
+            g = gc[gc["mat_bucket"] == lab]
+            if g.empty:
+                continue
+            r = {"Class": cl, "Maturity": lab}
+            r.update(stats_row(g, cmv, cdur, exc[exc["mat_bucket"] == lab]))
+            mt.append(r)
+        r = {"Class": cl, "Maturity": f"Total {cl}"}
+        r.update(stats_row(gc, cmv, cdur, exc))
+        mt.append(r)
+
+    summary = {"total": pd.DataFrame([kpi]), "vs_index": pd.DataFrame(vs), "rating": pd.DataFrame(rt),
+               "subsector": pd.DataFrame(ss), "maturity": pd.DataFrame(mt)}
+
+    # bond table
+    bt = b.drop(columns="_mv_rank").sort_values(["Issuer", "maturity"]).copy()
+    bt["Share of basket MV"] = bt["mv"] / bt["mv"].sum()
+    bt["mvdur"] = bt["mv"] * bt["dur"]
+    cols = {
+        "Issuer": "Issuer", "Subsector": "Subsector", "class": "Class", "index": "Index", "description": "Index description",
+        "ticker": "Index ticker", "cusip": "CUSIP", "coupon": "Coupon (%)", "maturity": "Maturity",
+        "ytm_years": "Years to maturity", "mat_bucket": "Maturity bucket", "rating": "Rating", "seniority": "Seniority", "ind4": "ICE industry (lvl 4)",
+        "on_list": "On your list", "pricing_date": "Pricing date", "face": "Face ($mn)", "price": "Price",
+        "mv": "MV ($mn)", "Share of basket MV": "Share of basket MV", "spread_issue": "Spread at issue (bp)",
+        "oas": "OAS (bp)", "d_issue": "Δ since issue (bp)", "oas_mtd": "OAS MTD chg (bp)",
+    }
+    if prev is not None:
+        cols.update({"oas_prev": "OAS prev (bp)", "d_prev": "Δ vs prev (bp)"})
+    cols.update({"ytw": "YTW (%)", "dur": "Eff. duration", "mvdur": "MV × Dur ($mn·yr)"})
+    bt = bt[list(cols)].rename(columns=cols)
+    bt["On your list"] = bt["On your list"].map({True: "Yes", False: ""})
+    return iss, summary, bt, rank_by
+
+
+# --------------------------------------------------------------------------- Excel output
+def write_excel(path, iss, summary, bt, meta, missing, info):
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    F = "Arial"
+    hdr_font = Font(name=F, size=10, bold=True, color="FFFFFF")
+    hdr_fill = PatternFill("solid", fgColor="1F3864")
+    body = Font(name=F, size=10)
+    bold = Font(name=F, size=10, bold=True)
+    title = Font(name=F, size=14, bold=True, color="1F3864")
+    sub = Font(name=F, size=11, bold=True, color="1F3864")
+    note = Font(name=F, size=9, italic=True, color="595959")
+    red = PatternFill("solid", fgColor="F8CBAD")
+    green = PatternFill("solid", fgColor="C6EFCE")
+    line = Border(bottom=Side(style="thin", color="BFBFBF"))
+
+    FMT = {
+        "bp": '#,##0;(#,##0);"-"', "dbp": '+#,##0;-#,##0;0', "mv": '#,##0.0',
+        "pct": '0.0%', "pct2": '0.00%', "num2": '0.00', "num3": '0.000', "date": 'yyyy-mm-dd', "int": '0',
+    }
+
+    def fmt_for(col: str):
+        c = col.lower()
+        if "δ" in c or "chg" in c or "contribution" in c or " − " in c:
+            return FMT["dbp"]
+        if "(bp)" in c:
+            return FMT["bp"]
+        if "mn·yr" in c:
+            return '#,##0'
+        if "($mn)" in c:
+            return FMT["mv"]
+        if "weight in index" in c:
+            return FMT["pct2"]
+        if "share" in c:
+            return FMT["pct"]
+        if "duration" in c or "price" in c or "ytw" in c or "years" in c:
+            return FMT["num2"]
+        if "coupon" in c:
+            return FMT["num3"]
+        if "date" in c or "maturity" in c:
+            return FMT["date"]
+        if c.startswith("#") or c == "rank":
+            return FMT["int"]
+        return None
+
+    def put_table(ws, df, r0, c0=1, color_cols=()):
+        for j, col in enumerate(df.columns):
+            c = ws.cell(r0, c0 + j, col)
+            c.font, c.fill = hdr_font, hdr_fill
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ws.row_dimensions[r0].height = 42
+        for i, row in enumerate(df.itertuples(index=False), start=1):
+            for j, v in enumerate(row):
+                if isinstance(v, float) and np.isnan(v):
+                    v = None
+                elif isinstance(v, pd.Timestamp):
+                    v = None if pd.isna(v) else v.to_pydatetime()
+                elif isinstance(v, (np.integer,)):
+                    v = int(v)
+                elif isinstance(v, (np.floating,)):
+                    v = float(v)
+                c = ws.cell(r0 + i, c0 + j, v)
+                c.font, c.border = body, line
+                f = fmt_for(df.columns[j])
+                if f:
+                    c.number_format = f
+        last = r0 + len(df)
+        for col in color_cols:
+            if col in df.columns and len(df):
+                L = get_column_letter(c0 + list(df.columns).index(col))
+                rng = f"{L}{r0 + 1}:{L}{last}"
+                ws.conditional_formatting.add(rng, CellIsRule(operator="greaterThan", formula=["0"], fill=red))
+                ws.conditional_formatting.add(rng, CellIsRule(operator="lessThan", formula=["0"], fill=green))
+        return last
+
+    def widths(ws, df, c0=1, minw=8, maxw=34):
+        for j, col in enumerate(df.columns):
+            vals = [len(str(col)) * 0.6] + [len(str(v)) for v in df[col].head(200) if pd.notna(v)]
+            ws.column_dimensions[get_column_letter(c0 + j)].width = max(minw, min(maxw, max(vals) + 2))
+
+    delta_cols = ["Δ since issue (bp)", "Δ vs prev (bp)", "OAS MTD chg (bp)", "Contribution (bp)"]
+
+    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+        wb = xw.book
+        # Summary
+        from openpyxl.chart import BarChart, Reference
+        from openpyxl.chart.label import DataLabelList
+        NAVY, GREY = "C00000", "A6A6A6"   # chart colours: AI = red, index ex AI = grey
+
+        def col_chart(title_, ytitle, cats, series, colors, w=17, h=7.5, labels=True, tfd=True):
+            ch = BarChart()
+            ch.type, ch.grouping, ch.overlap = "col", "clustered", -10
+            ch.title, ch.y_axis.title = title_, ytitle
+            ch.width, ch.height, ch.gapWidth = w, h, 60
+            ch.legend = None
+            for ref, color in zip(series, colors):
+                ch.add_data(ref, titles_from_data=tfd)
+                sr = ch.series[-1]
+                sr.graphicalProperties.solidFill = color
+                sr.graphicalProperties.line.solidFill = color
+            ch.set_categories(cats)
+            if labels:
+                ch.dataLabels = DataLabelList()
+                ch.dataLabels.showVal = True
+                ch.dataLabels.showSerName = False
+                ch.dataLabels.showCatName = False
+                ch.dataLabels.showLegendKey = False
+                ch.dataLabels.showPercent = False
+                ch.dataLabels.numFmt = "#,##0"
+            ch.y_axis.majorGridlines = None
+            ch.y_axis.numFmt = "#,##0"
+            ch.y_axis.delete = False
+            ch.x_axis.delete = False
+            ch.x_axis.tickLblPos = "low"
+            return ch
+
+        ws = wb.create_sheet("Summary")
+        ws.sheet_properties.tabColor = "1F3864"
+        ws["A1"] = "AI issuers — market-value-weighted spread tracker"; ws["A1"].font = title
+        ws["A2"] = info["source_line"]; ws["A2"].font = note
+        ws["A3"] = (f"All spreads MV-weighted (face × (price + accrued) / 100). Issuer ranking metric: "
+                    f"{RANK_COL[info['rank_by']]}. Δ since issue = index OAS − spread at issue, bonds on your list only.")
+        ws["A3"].font = note
+
+        def dcols(df):
+            return [c for c in df.columns if fmt_for(c) == FMT["dbp"]]
+
+        pos = {}
+        r = 5
+        for key, label in [("total", "Basket"),
+                           ("vs_index", "AI bonds vs the index ex AI"),
+                           ("rating", "By rating (AAA → CCC) — AI bonds vs index ex AI of the same rating; weight = ICE % of the index"),
+                           ("subsector", "By subsector — IG then HY; weight = ICE % of the index; MV×Dur share = within the class"),
+                           ("maturity", "By maturity bucket — IG then HY, vs index ex AI of the same class and bucket; weight = ICE % of the index")]:
+            df = summary[key]
+            if df.empty:
+                continue
+            ws.cell(r, 1, label).font = sub
+            first = r + 1
+            r = put_table(ws, df, first, color_cols=dcols(df))
+            pos[key] = (first, r, list(df.columns))
+            # bold the "Total IG / Total HY" lines
+            if key in ("subsector", "maturity"):
+                for i_, v_ in enumerate(df.iloc[:, 1], start=first + 1):
+                    if str(v_).startswith("Total"):
+                        for j_ in range(1, len(df.columns) + 1):
+                            c_ = ws.cell(i_, j_)
+                            c_.font = bold
+                            c_.fill = PatternFill("solid", fgColor="F2F2F2")
+            r += 3
+        max_cols = max(len(v[2]) for v in pos.values())
+        for j in range(1, max_cols + 1):
+            ws.column_dimensions[get_column_letter(j)].width = 11
+        ws.column_dimensions["A"].width = 28
+        ws.column_dimensions["B"].width = 26
+        ws.freeze_panes = "B5"
+
+        def ref(key, col, r0=None, r1=None):
+            first, last, cols = pos[key]
+            j = cols.index(col) + 1
+            if r0 is None:
+                return Reference(ws, min_col=j, min_row=first, max_row=last)
+            return Reference(ws, min_col=j, min_row=r0, max_row=r1)
+
+        def cats(key, col=1, r0=None, r1=None):
+            first, last, _ = pos[key]
+            return Reference(ws, min_col=col, min_row=r0 or first + 1, max_row=r1 or last)
+
+        def class_rows(key, cl):
+            """sheet rows of one class's buckets (excluding its Total line)"""
+            first, last, cols = pos[key]
+            df = summary[key]
+            rows_ = [first + 1 + i for i, (c, lab) in enumerate(zip(df["Class"], df.iloc[:, 1]))
+                     if c == cl and not str(lab).startswith("Total")]
+            return (min(rows_), max(rows_)) if rows_ else None
+
+        anchor_col = get_column_letter(max_cols + 2)
+        anchor_col2 = get_column_letter(max_cols + 12)
+        rk = RANK_COL[info["rank_by"]]
+        rks = rk.replace(" (bp)", "")
+        charts = []
+        charts.append(col_chart("OAS: AI bonds (red) vs index ex AI (grey)", "bp", cats("vs_index"),
+                                [ref("vs_index", "AI OAS (bp)"), ref("vs_index", "Index ex AI OAS (bp)")], [NAVY, GREY]))
+        charts.append(col_chart("OAS by rating: AI (red) vs index ex AI (grey)", "bp", cats("rating"),
+                                [ref("rating", "AI OAS (bp)"), ref("rating", "Index ex AI OAS (bp)")], [NAVY, GREY]))
+        if rk in pos["rating"][2] and summary["rating"][rk].notna().any():
+            charts.append(col_chart(f"{rks} by rating", "bp", cats("rating"), [ref("rating", rk)], [NAVY]))
+        for cl in ["IG", "HY"]:
+            if "subsector" in pos and (rr := class_rows("subsector", cl)) and rk in pos["subsector"][2]:
+                charts.append(col_chart(f"{rks} by subsector — {cl}", "bp", cats("subsector", 2, *rr),
+                                        [ref("subsector", rk, *rr)], [NAVY], tfd=False))
+        for cl in ["IG", "HY"]:
+            if "maturity" in pos and (rr := class_rows("maturity", cl)):
+                charts.append(col_chart(f"OAS by maturity — {cl}: AI (red) vs ex AI (grey)", "bp",
+                                        cats("maturity", 2, *rr),
+                                        [ref("maturity", "AI OAS (bp)", *rr), ref("maturity", "Index ex AI OAS (bp)", *rr)],
+                                        [NAVY, GREY], tfd=False))
+        for cl in ["IG", "HY"]:
+            if "maturity" in pos and (rr := class_rows("maturity", cl)) and rk in pos["maturity"][2]:
+                charts.append(col_chart(f"{rks} by maturity — {cl}", "bp", cats("maturity", 2, *rr),
+                                        [ref("maturity", rk, *rr)], [NAVY], tfd=False))
+        for cl in ["IG", "HY"]:
+            if "maturity" in pos and (rr := class_rows("maturity", cl)):
+                charts.append(col_chart(f"OAS MTD change by maturity — {cl}", "bp", cats("maturity", 2, *rr),
+                                        [ref("maturity", "OAS MTD chg (bp)", *rr)], [NAVY], tfd=False))
+        row = 5
+        for i, ch in enumerate(charts):
+            col = anchor_col if i % 2 == 0 else anchor_col2
+            ws.add_chart(ch, f"{col}{row}")
+            if i % 2 == 1:
+                row += 16
+        if len(charts) % 2 == 1:
+            row += 16
+        pos["_issuer_chart_row"] = row
+
+        # Issuer ranking
+        ws = wb.create_sheet("Issuer Ranking")
+        ws["A1"] = f"Issuers ranked by {RANK_COL[info['rank_by']]} — widest → tightest"; ws["A1"].font = title
+        ws["A2"] = ("All spreads/changes are MV-weighted across each issuer's bonds in the index. 'Δ since issue' "
+                    "uses only bonds on your list with a spread at issue. Weight in index = sum of ICE '% Mkt Value' of the issuer's bonds.")
+        ws["A2"].font = note
+        last = put_table(ws, iss, 4, color_cols=delta_cols)
+        widths(ws, iss)
+        ws.freeze_panes = "C5"
+        rk = RANK_COL[info["rank_by"]]
+        jr, ji = list(iss.columns).index(rk) + 1, list(iss.columns).index("Short name") + 1
+        n_rank = int(iss[rk].notna().sum())
+        if n_rank:
+            ch = col_chart(f"{rk.replace(' (bp)', '')} by issuer — widest → tightest", "bp",
+                           Reference(ws, min_col=ji, min_row=5, max_row=4 + n_rank),
+                           [Reference(ws, min_col=jr, min_row=4, max_row=4 + n_rank)], [NAVY],
+                           w=max(34, 1.3 * n_rank), h=10)
+            wb["Summary"].add_chart(ch, f"{anchor_col}{pos['_issuer_chart_row']}")
+            ch2 = col_chart(f"{rk.replace(' (bp)', '')} by issuer", "bp",
+                            Reference(ws, min_col=ji, min_row=5, max_row=4 + n_rank),
+                            [Reference(ws, min_col=jr, min_row=4, max_row=4 + n_rank)], [NAVY],
+                            w=max(34, 1.3 * n_rank), h=10)
+            ws.add_chart(ch2, f"A{last + 3}")
+
+        # Bonds
+        ws = wb.create_sheet("Bonds")
+        ws["A1"] = "All index bonds of the listed issuers"; ws["A1"].font = title
+        put_table(ws, bt, 3, color_cols=delta_cols)
+        widths(ws, bt)
+        ws.freeze_panes = "C4"
+        ws.auto_filter.ref = f"A3:{get_column_letter(len(bt.columns))}{3 + len(bt)}"
+
+        # Matching
+        ws = wb.create_sheet("Matching")
+        ws["A1"] = "How each issuer on your list was matched"; ws["A1"].font = title
+        last = put_table(ws, meta, 3)
+        widths(ws, meta)
+        ws.cell(last + 2, 1, "Listed bonds not found in the index (e.g. issued after the index date):").font = sub
+        if len(missing):
+            put_table(ws, missing, last + 3)
+        else:
+            ws.cell(last + 3, 1, "none").font = body
+
+        wb.remove(wb["Sheet"]) if "Sheet" in wb.sheetnames else None
+        for wsx in wb.worksheets:
+            wsx.sheet_view.showGridLines = False
+
+
+
+# --------------------------------------------------------------------------- PDF report
+def _pdf_font():
+    """Register a TTF with Δ / − / → glyphs (Arial on macOS/Windows, DejaVu on Linux); else Helvetica."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    cands = [("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+             ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/arialbd.ttf"),
+             ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+             ("/Library/Fonts/Arial.ttf", "/Library/Fonts/Arial Bold.ttf")]
+    for reg, bold in cands:
+        if Path(reg).exists() and Path(bold).exists():
+            try:
+                pdfmetrics.registerFont(TTFont("RptFont", reg))
+                pdfmetrics.registerFont(TTFont("RptFont-Bold", bold))
+                return "RptFont", "RptFont-Bold", True
+            except Exception:
+                pass
+    return "Helvetica", "Helvetica-Bold", False
+
+
+def write_pdf(path, iss, summary, info):
+    import io
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (Image, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table,
+                                    TableStyle)
+
+    FONT, BOLD, unicode_ok = _pdf_font()
+
+    def t(x):
+        x = str(x)
+        if not unicode_ok:
+            x = x.replace("Δ", "Chg").replace("−", "-").replace("→", "->")
+        return x
+
+    RED, GREY, NAVY = "#C00000", "#A6A6A6", "#1F3864"
+    c_navy, c_red, c_green = colors.HexColor(NAVY), colors.HexColor("#F8CBAD"), colors.HexColor("#C6EFCE")
+    rk = RANK_COL[info["rank_by"]]
+    rk_short = rk.replace(" (bp)", "")
+
+    sty = {
+        "title": ParagraphStyle("t", fontName=BOLD, fontSize=15, textColor=c_navy, leading=18),
+        "sub": ParagraphStyle("s", fontName=FONT, fontSize=7.5, textColor=colors.HexColor("#595959"), leading=9.5),
+        "h": ParagraphStyle("h", fontName=BOLD, fontSize=9, textColor=c_navy, leading=11, spaceBefore=4, spaceAfter=2),
+        "note": ParagraphStyle("n", fontName=FONT, fontSize=6.5, textColor=colors.HexColor("#595959"), leading=8),
+        "kv": ParagraphStyle("kv", fontName=BOLD, fontSize=13, textColor=c_navy, leading=15, alignment=1),
+        "kl": ParagraphStyle("kl", fontName=FONT, fontSize=6.8, textColor=colors.HexColor("#595959"), leading=8, alignment=1),
+    }
+
+    def num(v, kind):
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            return ""
+        if kind == "bp":
+            return f"{v:,.0f}"
+        if kind == "d":
+            return f"{v:+,.0f}".replace("-", t("−"))
+        if kind == "d1":
+            v = 0.0 if abs(v) < 0.05 else v
+            return f"{v:+,.1f}".replace("-", t("−"))
+        if kind == "mv":
+            return f"{v:,.0f}"
+        if kind == "bnyr":
+            return f"{v / 1000:,.0f}"
+        if kind == "pct":
+            return f"{v:.1%}"
+        if kind == "pct2":
+            return f"{v:.2%}"
+        if kind == "x2":
+            return f"{v:.1f}"
+        if kind == "int":
+            return f"{int(v)}"
+        return t(v)
+
+    def table(df, spec, col_w, font_size=7, total_col=None, pad=1.6):
+        """spec: list of (column, header, kind). kind 'd' columns get red/green fills."""
+        data = [[Paragraph(t(h), ParagraphStyle("th", fontName=BOLD, fontSize=font_size - 0.5,
+                                                 textColor=colors.white, leading=font_size + 1, alignment=1))
+                 for _, h, _ in spec]]
+        style = [("FONT", (0, 1), (-1, -1), FONT, font_size), ("BACKGROUND", (0, 0), (-1, 0), c_navy),
+                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
+                 ("ALIGN", (0, 1), (0, -1), "LEFT"), ("LINEBELOW", (0, 1), (-1, -1), 0.25, colors.HexColor("#BFBFBF")),
+                 ("TOPPADDING", (0, 0), (-1, -1), pad), ("BOTTOMPADDING", (0, 0), (-1, -1), pad),
+                 ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3)]
+        prev_cls = None
+        for i, row in enumerate(df.itertuples(index=False), start=1):
+            vals = dict(zip(df.columns, row))
+            if total_col and str(vals.get(total_col, "")).startswith("Total"):
+                style += [("FONT", (0, i), (-1, i), BOLD, font_size),
+                          ("BACKGROUND", (0, i), (-1, i), colors.HexColor("#F2F2F2")),
+                          ("LINEBELOW", (0, i), (-1, i), 0.6, colors.HexColor("#7F7F7F"))]
+            if total_col and "Class" in vals:
+                if vals["Class"] == prev_cls and not str(vals.get(total_col, "")).startswith("Total"):
+                    vals = dict(vals, Class="")
+                else:
+                    prev_cls = vals["Class"]
+            line = []
+            for j, (col, _, kind) in enumerate(spec):
+                v = vals.get(col)
+                line.append(num(v, kind) if kind != "txt" else t("" if v is None or (isinstance(v, float) and np.isnan(v)) else v))
+                if kind == "txt":
+                    style.append(("ALIGN", (j, i), (j, i), "LEFT"))
+                if kind in ("d", "d1") and isinstance(v, (int, float)) and not np.isnan(v) and v != 0:
+                    style.append(("BACKGROUND", (j, i), (j, i), c_red if v > 0 else c_green))
+            data.append(line)
+        tb = Table(data, colWidths=col_w, repeatRows=1)
+        tb.setStyle(TableStyle(style))
+        return tb
+
+    def bar_png(cats, series, colors_, title_, w_in, h_in, rot=0, labels=True, fs=7):
+        fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=200)
+        n = len(series)
+        width = 0.8 / n
+        x = np.arange(len(cats))
+        for k, (vals, col) in enumerate(zip(series, colors_)):
+            vals = np.array([np.nan if v is None else v for v in vals], dtype=float)
+            pos = x - 0.4 + width * (k + 0.5)
+            bars = ax.bar(pos, np.nan_to_num(vals), width * 0.92, color=col)
+            if labels:
+                for b_, v in zip(bars, vals):
+                    if np.isnan(v):
+                        continue
+                    txt = f"{v:+.0f}" if any(np.nanmin(s_) < 0 for s_ in [vals]) or "Δ" in title_ or "chg" in title_.lower() or "MTD" in title_ else f"{v:.0f}"
+                    ax.annotate(txt, (b_.get_x() + b_.get_width() / 2, v), xytext=(0, 2 if v >= 0 else -2),
+                                textcoords="offset points", ha="center", va="bottom" if v >= 0 else "top",
+                                fontsize=fs - 1, color="#333333")
+        ax.set_xticks(x)
+        ax.set_xticklabels([str(c) for c in cats], rotation=rot, ha="right" if rot else "center", fontsize=fs - 0.5)
+        ax.set_title(title_, fontsize=fs + 1.5, fontweight="bold", color="#1F3864", loc="left")
+        ax.axhline(0, color="#7F7F7F", lw=0.6)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.spines["left"].set_color("#BFBFBF"); ax.spines["bottom"].set_visible(False)
+        ax.tick_params(axis="y", labelsize=fs - 1, colors="#595959", length=0)
+        ax.tick_params(axis="x", length=0)
+        ax.set_ylabel("bp", fontsize=fs - 1, color="#595959")
+        ax.margins(y=0.15)
+        fig.tight_layout(pad=0.4)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png")
+        plt.close(fig)
+        buf.seek(0)
+        return Image(buf, width=w_in * 72, height=h_in * 72)
+
+    ABBR = {"Data Center Owner/Operator": "Data centers", "Compute Hardware/Systems": "Compute hardware",
+            "Power/Electrical Infrastructure": "Power infra", "Hyperscaler": "Hyperscalers"}
+
+    def wrap_lab(s, n=12):
+        s = ABBR.get(str(s), s)
+        words, out, line = str(s).split(), [], ""
+        for w in words:
+            if len(line) + len(w) + 1 > n and line:
+                out.append(line); line = w
+            else:
+                line = (line + " " + w).strip()
+        out.append(line)
+        return "\n".join(out)
+
+    tot = summary["total"].iloc[0]
+    vs, rt, ss = summary["vs_index"], summary["rating"], summary["subsector"]
+    has_prev = "Δ vs prev (bp)" in summary["total"].columns
+
+    # ---------------- page 1
+    story = []
+    story.append(Paragraph(t("AI issuers — credit spread monitor"), sty["title"]))
+    story.append(Spacer(1, 4))
+
+    W = landscape(A4)[0] - 2 * 12 * mm
+
+    # ---------- helpers for a "tables left / 2x2 charts right" page
+    cw, chh = 2.6, 2.2
+    CHART_W = 2 * (cw * 72 + 4)
+
+    def two_col(left, charts, gap=7):
+        cells = [charts[i:i + 2] for i in range(0, len(charts), 2)]
+        cells = [c + [""] * (2 - len(c)) for c in cells]
+        grid = Table(cells, colWidths=[cw * 72 + 4] * 2)
+        grid.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 1), ("RIGHTPADDING", (0, 0), (-1, -1), 1),
+                                  ("TOPPADDING", (0, 0), (-1, -1), 1), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]))
+        left2 = []
+        for x in left:
+            if isinstance(x, Paragraph) and left2:
+                left2.append(Spacer(1, gap))
+            left2.append(x)
+        lt = Table([[x] for x in left2], colWidths=[W - CHART_W - 10])
+        lt.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
+                                ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
+        body = Table([[lt, grid]], colWidths=[W - CHART_W, CHART_W])
+        body.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                                  ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+        return body
+
+    LW = W - CHART_W - 10            # width available for the tables
+
+    def left_height(left, gap):
+        """height (pt) of the stacked left-hand tables, to size the charts so both columns end level"""
+        left2 = []
+        for x in left:
+            if isinstance(x, Paragraph) and left2:
+                left2.append(Spacer(1, gap))
+            left2.append(x)
+        lt = Table([[x] for x in left2], colWidths=[LW])
+        lt.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
+                                ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
+        return lt.wrap(LW, 10_000)[1]
+
+    def fit(first_w, n_rest, extra=None):
+        extra = extra or []
+        rest = (LW - first_w - sum(extra)) / n_rest
+        return [first_w] + extra + [rest] * n_rest
+
+    prev_spec = [("Δ vs prev (bp)", "Δ prev", "d")] if has_prev else []
+    DURC = "MV × Dur ($mn·yr)"
+
+    # ---------------- page 1: summary
+    vs_spec = [("Index", "Index", "txt"), ("As of", "As of", "txt"), ("# AI bonds", "# AI bonds", "int"),
+               ("AI weight in index", "AI weight", "pct"), ("AI " + DURC, "AI MV×Dur ($bn·yr)", "bnyr"),
+               ("AI OAS (bp)", "AI OAS", "bp"), ("Index ex AI OAS (bp)", "Ex AI OAS", "bp"),
+               ("AI − ex AI (bp)", "AI − ex AI", "d"), ("AI MTD chg (bp)", "AI MTD", "d"),
+               ("Ex AI MTD chg (bp)", "Ex AI MTD", "d")]
+    if has_prev:
+        vs_spec += [("AI Δ vs prev (bp)", "AI Δ prev", "d"), ("Ex AI Δ vs prev (bp)", "Ex AI Δ prev", "d")]
+    rt_spec = [("Rating", "Rating", "txt"), ("# issuers", "# iss.", "int"), ("# bonds", "# bonds", "int"),
+               ("Weight in index", "Wt in index", "pct2"), (DURC, "MV×Dur ($bn·yr)", "bnyr"),
+               ("AI OAS (bp)", "AI OAS", "bp"), ("Index ex AI OAS (bp)", "Ex AI OAS", "bp"),
+               ("AI − ex AI (bp)", "AI − ex AI", "d"), ("OAS MTD chg (bp)", "AI MTD", "d"),
+               ("Ex AI MTD chg (bp)", "Ex AI MTD", "d")] + prev_spec + \
+              [("Δ since issue (bp)", "Δ since issue", "d")]
+    ss_spec = [("Class", "", "txt"), ("Subsector", "Subsector", "txt"), ("# issuers", "# iss.", "int"),
+               ("# bonds", "# bonds", "int"), ("Weight in index", "Wt in index", "pct2"),
+               (DURC, "MV×Dur ($bn·yr)", "bnyr"),
+               ("OAS (bp)", "OAS", "bp"), ("OAS MTD chg (bp)", "MTD", "d")] + prev_spec + \
+              [("Δ since issue (bp)", "Δ since issue", "d"), ("Eff. duration", "Dur.", "x2")]
+    left = [Paragraph("AI bonds vs index ex AI", sty["h"]),
+            table(vs, vs_spec, fit(30, len(vs_spec) - 2, [46]), font_size=7.8, pad=3.9),
+            Paragraph(t("By rating (AAA → CCC) · vs index ex AI, same rating"), sty["h"]),
+            table(rt, rt_spec, fit(36, len(rt_spec) - 1), font_size=7.8, pad=3.9),
+            Paragraph(t("By subsector — IG then HY · weight = % of index"), sty["h"]),
+            table(ss, ss_spec, fit(18, len(ss_spec) - 2, [112]), total_col="Subsector", font_size=7.8, pad=3.9)]
+
+    def lab_cls(df, col):
+        return [f"{c} · {ABBR.get(x, x)}" for c, x in zip(df["Class"], df[col])]
+
+    ss_c = ss[~ss["Subsector"].astype(str).str.startswith("Total")]
+    GAP1 = 20
+    chh1 = (left_height(left, GAP1) - 2 * 3) / 2 / 72   # 2 chart rows, 3pt padding each
+    charts1 = [
+        bar_png(list(vs["Index"]), [vs["AI OAS (bp)"], vs["Index ex AI OAS (bp)"]], [RED, GREY],
+                "OAS: AI (red) vs index ex AI (grey)", cw, chh1),
+        bar_png(list(rt["Rating"]), [rt["AI OAS (bp)"], rt["Index ex AI OAS (bp)"]], [RED, GREY],
+                "OAS by rating: AI (red) vs ex AI (grey)", cw, chh1),
+        bar_png(list(rt["Rating"]), [rt[rk]] if rk in rt else [rt["OAS MTD chg (bp)"]], [RED],
+                t(f"{rk_short} by rating"), cw, chh1),
+        bar_png(lab_cls(ss_c, "Subsector"), [ss_c[rk]] if rk in ss_c else [ss_c["OAS (bp)"]], [RED],
+                t(f"{rk_short} by subsector (IG · / HY ·)"), cw, chh1, rot=35, fs=6.5),
+    ]
+    story.append(Spacer(1, 4))
+    story.append(two_col(left, charts1, gap=GAP1))
+    story.append(Spacer(1, 4))
+
+    # ---------------- page 2: maturity buckets
+    mt = summary.get("maturity", pd.DataFrame())
+    if not mt.empty:
+        story.append(PageBreak())
+        story.append(Paragraph(t("Maturity profile — IG and HY"), sty["title"]))
+        story.append(Spacer(1, 4))
+        mt_spec = [("Class", "", "txt"), ("Maturity", "Maturity", "txt"), ("# issuers", "# iss.", "int"),
+                   ("# bonds", "# bonds", "int"), ("Weight in index", "Wt in index", "pct2"),
+                   (DURC, "MV×Dur ($bn·yr)", "bnyr"), ("Share of MV × Dur", "Share MV×Dur", "pct"),
+                   ("AI OAS (bp)", "AI OAS", "bp"), ("Index ex AI OAS (bp)", "Ex AI OAS", "bp"),
+                   ("AI − ex AI (bp)", "AI − ex AI", "d"), ("OAS MTD chg (bp)", "AI MTD", "d"),
+                   ("Ex AI MTD chg (bp)", "Ex AI MTD", "d")] + prev_spec + \
+                  [("Δ since issue (bp)", "Δ since issue", "d"), ("Eff. duration", "Dur.", "x2")]
+        for cl in ["IG", "HY"]:
+            m = mt[mt["Class"] == cl]
+            if m.empty:
+                continue
+            fw = (W - 30 - 60) / (len(mt_spec) - 2)
+            story += [Paragraph(f"{cl} — by maturity", sty["h"]),
+                      table(m, mt_spec, [30, 60] + [fw] * (len(mt_spec) - 2), total_col="Maturity"),
+                      Spacer(1, 6)]
+        c3w = (W - 12) / 3 / 72
+        rows_ = []
+        for cl in ["IG", "HY"]:
+            m = mt[(mt["Class"] == cl) & ~mt["Maturity"].astype(str).str.startswith("Total")]
+            if m.empty:
+                continue
+            cats_ = list(m["Maturity"])
+            row_ = [bar_png(cats_, [m["AI OAS (bp)"], m["Index ex AI OAS (bp)"]], [RED, GREY],
+                            f"{cl} OAS: AI (red) vs ex AI (grey)", c3w, 1.85)]
+            if rk in m and rk != "OAS MTD chg (bp)":
+                row_.append(bar_png(cats_, [m[rk]], [RED], t(f"{cl} {rk_short} by maturity"), c3w, 1.85))
+            row_.append(bar_png(cats_, [m["OAS MTD chg (bp)"]], [RED], f"{cl} OAS MTD change by maturity", c3w, 1.85))
+            rows_.append(row_ + [""] * (3 - len(row_)))
+        if rows_:
+            ct = Table(rows_, colWidths=[c3w * 72 + 4] * 3)
+            ct.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                                    ("TOPPADDING", (0, 0), (-1, -1), 1), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]))
+            story.append(ct)
+
+    # ---------------- page 3: issuer ranking
+    story.append(PageBreak())
+    story.append(Paragraph(t(f"Issuer ranking — {rk_short}, widest → tightest"), sty["title"]))
+    story.append(Spacer(1, 3))
+    ranked = iss[iss[rk].notna()]
+    story.append(bar_png(list(ranked["Short name"]), [ranked[rk]], [RED], t(f"{rk_short} by issuer (bp)"),
+                         W / 72, 2.3, rot=40, fs=7))
+    is_spec = [("Rank", "#", "int"), ("Short name", "Issuer", "txt"), ("Subsector", "Subsector", "txt"),
+               ("Class", "Class", "txt"), ("Rating (most MV)", "Rating", "txt"), ("# bonds", "# bonds", "int"),
+               ("MV ($mn)", "MV ($mn)", "mv"), (DURC, "MV×Dur ($bn·yr)", "bnyr"),
+               ("Weight in index", "Wt in index", "pct2"), ("OAS (bp)", "OAS", "bp"),
+               ("# bonds w/ issue spread", "# w/ issue spread", "int"), ("Spread at issue (bp)", "Spread at issue", "bp"),
+               ("Δ since issue (bp)", "Δ since issue", "d"), ("OAS MTD chg (bp)", "MTD", "d")] + prev_spec + \
+              [("Eff. duration", "Dur.", "x2")]
+    iss2 = iss.copy()
+    iss2["Subsector"] = iss2["Subsector"].fillna("")
+    fixed = {"#": 18, "Issuer": 100, "Subsector": 112, "Class": 30}
+    rest = (W - sum(fixed.values())) / (len(is_spec) - len(fixed))
+    widths_ = [fixed.get(h, rest) for _, h, _ in is_spec]
+    story.append(table(iss2, is_spec, widths_, font_size=6.6))
+
+    def on_page(cv, doc):
+        cv.saveState()
+        cv.setFont(FONT, 6.5)
+        cv.setFillColor(colors.HexColor("#7F7F7F"))
+        cv.drawString(12 * mm, 7 * mm, t(f"AI credit spread monitor · generated {datetime.now():%Y-%m-%d %H:%M}"))
+        cv.drawRightString(landscape(A4)[0] - 12 * mm, 7 * mm, f"{doc.page}")
+        cv.setStrokeColor(c_red.clone(red=0.75, green=0, blue=0) if hasattr(c_red, "clone") else colors.red)
+        cv.setStrokeColor(colors.HexColor(RED))
+        cv.setLineWidth(2)
+        cv.line(12 * mm, landscape(A4)[1] - 8 * mm, landscape(A4)[0] - 12 * mm, landscape(A4)[1] - 8 * mm)
+        cv.restoreState()
+
+    doc = SimpleDocTemplate(str(path), pagesize=landscape(A4), leftMargin=12 * mm, rightMargin=12 * mm,
+                            topMargin=11 * mm, bottomMargin=11 * mm, title="AI credit spread monitor")
+    doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
+
+
+# --------------------------------------------------------------------------- main
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--folder", type=Path, default=Path(FOLDER),
+                    help="folder with the input files (default: FOLDER in the SETTINGS block)")
+    ap.add_argument("--index", nargs="+", type=Path, default=None,
+                    help="ICE index export(s); default: IG_FILE and HY_FILE in --folder")
+    ap.add_argument("--issuers", type=Path, default=None, help="issuer list; default: ISSUERS_FILE in --folder")
+    ap.add_argument("--prev", nargs="+", type=Path, default=None, help="older export(s) of the same index(es)")
+    ap.add_argument("--rank-by", choices=list(RANK_COL), default=None)
+    ap.add_argument("--out", type=Path, default=None, help="output .xlsx (default: in the output folder)")
+    ap.add_argument("--no-pdf", action="store_true", help="skip the PDF report")
+    a, _unknown = ap.parse_known_args(argv)   # tolerate extra args passed by Jupyter / Spyder
+
+    folder = a.folder.expanduser()
+    if not folder.is_dir():
+        sys.exit(f"Folder not found: {folder}\nEdit FOLDER in the SETTINGS block or pass --folder.")
+
+    def in_folder(p):
+        p = Path(p).expanduser()
+        return p if p.is_absolute() else folder / p
+
+    if a.index:
+        a.index = [in_folder(p) for p in a.index]
+    else:
+        a.index = []
+        for name in (IG_FILE, HY_FILE):
+            if not name:
+                continue
+            p = folder / name
+            if p.exists():
+                a.index.append(p)
+            else:
+                print(f"  warning: {p.name} not found in {folder} — skipped")
+        if not a.index:
+            sys.exit(f"No index file found in {folder} (looked for {IG_FILE}, {HY_FILE}).")
+    missing_files = [p for p in a.index if not p.exists()]
+    if missing_files:
+        sys.exit("Index file(s) not found: " + ", ".join(map(str, missing_files)))
+    a.issuers = in_folder(a.issuers) if a.issuers else folder / ISSUERS_FILE
+    if not a.issuers.exists():
+        sys.exit(f"Issuer list not found: {a.issuers}")
+    prev_list = a.prev if a.prev else PREV_FILES
+    a.prev = [in_folder(p) for p in prev_list] if prev_list else None
+    out_dir = Path(OUTPUT_FOLDER).expanduser() if OUTPUT_FOLDER else folder
+    print(f"Folder: {folder}")
+
+    print("Loading index files…")
+    idx_full, idx = load_indices(a.index)
+    prev = None
+    if a.prev:
+        print("Loading previous index files…")
+        prev = load_indices(a.prev)[1]
+    print("Loading issuer list…")
+    lst = load_issuer_list(a.issuers)
+
+    bonds, meta = match_issuers(idx, lst)
+    missing = listed_bonds_not_in_index(idx, lst)
+    if bonds.empty:
+        sys.exit("No index bonds matched any issuer on the list — check tickers/CUSIPs.")
+    iss, summary, bt, rank_by = build(bonds, idx_full, prev, a.rank_by)
+
+    dates = ", ".join(f"{k} {d}" for k, d in idx.groupby("index")["index_date"].first().items())
+    src = f"Source: ICE BofA index constituents — {dates}"
+    if prev is not None:
+        pd_ = ", ".join(f"{k} {d}" for k, d in prev.groupby("index")["index_date"].first().items())
+        src += f"; previous: {pd_}"
+    src += f". Issuer list: {a.issuers.name}."
+    out = in_folder(a.out) if a.out else out_dir / f"AI_bond_tracker_{idx['index_date'].iloc[0]}.xlsx"
+    write_excel(out, iss, summary, bt, meta, missing, {"source_line": src, "rank_by": rank_by})
+    if not a.no_pdf:
+        notes = ["Method: market value = face × (price + accrued)/100; all spreads and changes MV-weighted. "
+                 "Δ since issue = index OAS − spread at issue (new-issue spread vs OAS: not strictly like for like "
+                 "for callable bonds). Index ex AI = the index without any bond of the listed issuers."]
+        dts = idx.groupby("index")["index_date"].first()
+        if dts.nunique() > 1:
+            notes.append("Note: index files have different dates (" + ", ".join(f"{k} {d}" for k, d in dts.items())
+                         + ") — combined basket figures mix dates; MTD changes refer to each file's own month.")
+        nf = meta[meta["Matched on"] == "NOT FOUND"]["Issuer"].tolist()
+        if nf or len(missing):
+            notes.append(f"Not in the index files: {len(missing)} listed bonds (e.g. issued after the index date, FRNs, "
+                         f"144A without index eligibility)" + (f"; issuers with no index bond: {', '.join(map(str, nf))}." if nf else "."))
+        pdf_out = Path(out).with_suffix(".pdf")
+        write_pdf(pdf_out, iss, summary, {"source_line": src, "rank_by": rank_by, "notes": notes})
+        print(f"Written: {pdf_out}")
+
+    t = summary["total"].iloc[0]
+    print(f"\n{len(iss)} issuers, {int(t['# bonds'])} index bonds, MV ${t['MV ($mn)']:,.0f}mn")
+    print(f"Basket OAS {t['OAS (bp)']:.0f} bp | MTD {t['OAS MTD chg (bp)']:+.0f} bp"
+          + (f" | since issue {t['Δ since issue (bp)']:+.0f} bp ({int(t['# bonds w/ issue spread'])} bonds)"
+             if pd.notna(t['Δ since issue (bp)']) else "")
+          + (f" | vs prev {t['Δ vs prev (bp)']:+.0f} bp" if pd.notna(t.get('Δ vs prev (bp)', np.nan)) else ""))
+    for _, v in summary["vs_index"].iterrows():
+        print(f"{v['Index']} ex AI: OAS {v['Index ex AI OAS (bp)']:.0f} bp vs AI {v['AI OAS (bp)']:.0f} bp "
+              f"({v['AI − ex AI (bp)']:+.0f}) | MTD ex AI {v['Ex AI MTD chg (bp)']:+.0f} vs AI {v['AI MTD chg (bp)']:+.0f}")
+    nf = meta[meta["Matched on"] == "NOT FOUND"]["Issuer"].tolist()
+    if nf:
+        print("Not found in index:", ", ".join(map(str, nf)))
+    print(f"Written: {out}")
+
+
+if __name__ == "__main__":
+    main()
