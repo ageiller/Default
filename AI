@@ -94,6 +94,11 @@ INDEX_COLS = {
     "pct_mv": ["% mkt value"],
     "oas": ["oas"],
     "oas_mtd": ["oas mtd change"],
+    # optional extra history columns you can add to the ICE export (any of these headers works)
+    "oas_1w": ["oas 1w change", "oas 1w chg", "oas 1wk change", "oas 1 week change", "oas wtd change",
+               "oas week change", "oas 1w change (bp)"],
+    "oas_3m": ["oas 3m change", "oas 3m chg", "oas 3mth change", "oas 3 month change", "oas 3 months change",
+               "oas 3m change (bp)"],
     "ytw": ["yield to worst (s.a.)", "yield to worst"],
     "dur": ["effective duration"],
     "seniority": ["subordination type"],
@@ -141,7 +146,7 @@ def load_index(path: Path) -> tuple[pd.DataFrame, str, str]:
     out["cusip8"] = out["cusip"].str[:8]
     out["cusip6"] = out["cusip"].str[:6]
     out["ticker"] = out["ticker"].astype(str).str.strip().str.upper()
-    for c in ["coupon", "face", "price", "accrued", "pct_mv", "oas", "oas_mtd", "ytw", "dur"]:
+    for c in ["coupon", "face", "price", "accrued", "pct_mv", "oas", "oas_mtd", "oas_1w", "oas_3m", "ytw", "dur"]:
         out[c] = pd.to_numeric(out[c], errors="coerce")
     out["maturity"] = pd.to_datetime(out["maturity"], errors="coerce")
     out = out[out["price"].notna() & out["face"].notna()]
@@ -173,7 +178,7 @@ LIST_COLS = {
     "issuer": ["issuer", "issuer name", "name", "company"],
     "ticker": ["ticker", "bond ticker"],
     "cusip": ["cusip", "cusip-9", "cusip9", "cusip-6", "cusip6"],
-    "subsector": ["subsector", "sub-sector", "sector", "category", "bucket"],
+    "subsector": ["subsector", "sub-sector", "ai capex category", "capex category", "sector", "category", "bucket"],
     "spread_issue": ["spread at issue", "spread at issue (bp)", "issue spread", "spread", "new issue spread"],
     "pricing_date": ["pricing date", "issue date", "date"],
 }
@@ -191,9 +196,19 @@ def load_issuer_list(path: Path) -> pd.DataFrame:
         if not any(n in df.columns for k in ("issuer", "ticker", "cusip") for n in LIST_COLS[k]):
             continue
         o = pd.DataFrame(index=df.index)
+        used = {}
         for key, names in LIST_COLS.items():
             col = next((n for n in names if n in df.columns), None)
+            if col is None and key == "subsector":
+                # any header containing one of these words, e.g. "AI Capex Category", "AI subsector"
+                col = next((c for c in df.columns
+                            if any(w in c for w in ("subsector", "sub-sector", "category", "sector"))), None)
             o[key] = df[col] if col else np.nan
+            used[key] = col
+        print(f"  sheet '{name}': columns used -> " + ", ".join(f"{k}='{v}'" for k, v in used.items() if v))
+        if used["subsector"] is None:
+            print(f"  WARNING sheet '{name}': no subsector column found (expected e.g. 'Subsector' or "
+                  f"'AI Capex Category') — subsector tables will show '(blank)'")
         o["sheet"] = name
         parts.append(o)
     if not parts:
@@ -285,6 +300,8 @@ def aggregate(b: pd.DataFrame) -> dict:
         "MV ($mn)": b["mv"].sum(),
         "OAS (bp)": wavg(b["oas"], b["mv"]),
         "OAS MTD chg (bp)": wavg(b["oas_mtd"], b["mv"]),
+        "OAS 1W chg (bp)": wavg(b["oas_1w"], b["mv"]) if "oas_1w" in b else np.nan,
+        "OAS 3M chg (bp)": wavg(b["oas_3m"], b["mv"]) if "oas_3m" in b else np.nan,
         "Δ vs prev (bp)": wavg(b["d_prev"], b["mv"]) if "d_prev" in b else np.nan,
         "# bonds w/ issue spread": int(iss.sum()),
         "Spread at issue (bp)": wavg(b.loc[iss, "spread_issue"], b.loc[iss, "mv"]),
@@ -352,8 +369,10 @@ def build(bonds: pd.DataFrame, idx: pd.DataFrame, prev: pd.DataFrame | None, ran
         # actual index weight: sum of the ICE '% Mkt Value' of the issuer's bonds (per index if several)
         w_ = g.groupby("index")["pct_mv"].sum() / 100
         r["Weight in index"] = float(w_.sum())
+        r["Face ($mn)"] = float(g["face"].sum())          # total ICE 'Face Value_LOC' of the issuer's index bonds
         recs.append(r)
     iss = pd.DataFrame(recs)
+    iss = iss.drop(columns=[c for c in ("OAS 1W chg (bp)", "OAS 3M chg (bp)") if c in iss and iss[c].isna().all()])
     # contribution to the basket figure of the ranking metric: weight = MV of the bonds that metric uses
     iss = iss.drop(columns="_mv_rank")
     def short(n):
@@ -364,12 +383,20 @@ def build(bonds: pd.DataFrame, idx: pd.DataFrame, prev: pd.DataFrame | None, ran
         n = n.replace("Space Exploration", "SpaceX").replace("Advanced Micro Devices", "AMD").replace(".com", "")
         return n if len(n) <= 22 else n[:21] + "…"
     iss.insert(1, "Short name", iss["Issuer"].map(short))
+    # put Face next to MV in the Excel table
+    cols_ = list(iss.columns)
+    cols_.remove("Face ($mn)")
+    cols_.insert(cols_.index("MV ($mn)"), "Face ($mn)")
+    iss = iss[cols_]
     iss = iss.sort_values(rcol, ascending=False, na_position="last").reset_index(drop=True)
     iss.insert(0, "Rank", np.where(iss[rcol].notna(), np.arange(1, len(iss) + 1), np.nan))
 
     # ---------------- summary tables
     RATING_ORDER = ["AAA", "AA", "A", "BBB", "BB", "B", "CCC", "CC", "C", "D", "NR"]
     has_prev = prev is not None
+    # 1-week / 3-month columns appear only when the index files contain them
+    has_1w = "oas_1w" in idx and idx["oas_1w"].notna().any()
+    has_3m = "oas_3m" in idx and idx["oas_3m"].notna().any()
     DUR = "MV × Dur ($mn·yr)"
 
     def rbucket(s):
@@ -397,6 +424,10 @@ def build(bonds: pd.DataFrame, idx: pd.DataFrame, prev: pd.DataFrame | None, ran
     kpi = {"Basket": "AI issuers (all listed)", "# issuers": b["Issuer"].nunique(), "# bonds": len(b),
            "MV ($mn)": a_["MV ($mn)"], DUR: a_[DUR], "OAS (bp)": a_["OAS (bp)"],
            "OAS MTD chg (bp)": a_["OAS MTD chg (bp)"]}
+    if has_1w:
+        kpi["OAS 1W chg (bp)"] = a_["OAS 1W chg (bp)"]
+    if has_3m:
+        kpi["OAS 3M chg (bp)"] = a_["OAS 3M chg (bp)"]
     if has_prev:
         kpi["Δ vs prev (bp)"] = a_["Δ vs prev (bp)"]
     kpi.update({"Δ since issue (bp)": a_["Δ since issue (bp)"], "# bonds w/ issue spread": a_["# bonds w/ issue spread"],
@@ -412,6 +443,10 @@ def build(bonds: pd.DataFrame, idx: pd.DataFrame, prev: pd.DataFrame | None, ran
              "AI OAS (bp)": A["OAS (bp)"], "Index ex AI OAS (bp)": E["OAS (bp)"],
              "AI − ex AI (bp)": A["OAS (bp)"] - E["OAS (bp)"],
              "AI MTD chg (bp)": A["OAS MTD chg (bp)"], "Ex AI MTD chg (bp)": E["OAS MTD chg (bp)"]}
+        if has_1w:
+            r.update({"AI 1W chg (bp)": A["OAS 1W chg (bp)"], "Ex AI 1W chg (bp)": E["OAS 1W chg (bp)"]})
+        if has_3m:
+            r.update({"AI 3M chg (bp)": A["OAS 3M chg (bp)"], "Ex AI 3M chg (bp)": E["OAS 3M chg (bp)"]})
         if has_prev:
             r.update({"AI Δ vs prev (bp)": A["Δ vs prev (bp)"], "Ex AI Δ vs prev (bp)": E["Δ vs prev (bp)"]})
         r.update({"AI duration": A["Eff. duration"], "Ex AI duration": E["Eff. duration"]})
@@ -431,6 +466,14 @@ def build(bonds: pd.DataFrame, idx: pd.DataFrame, prev: pd.DataFrame | None, ran
         r["OAS MTD chg (bp)"] = A["OAS MTD chg (bp)"]
         if ex is not None:
             r["Ex AI MTD chg (bp)"] = E["OAS MTD chg (bp)"]
+        if has_1w:
+            r["OAS 1W chg (bp)"] = A["OAS 1W chg (bp)"]
+            if ex is not None:
+                r["Ex AI 1W chg (bp)"] = E["OAS 1W chg (bp)"]
+        if has_3m:
+            r["OAS 3M chg (bp)"] = A["OAS 3M chg (bp)"]
+            if ex is not None:
+                r["Ex AI 3M chg (bp)"] = E["OAS 3M chg (bp)"]
         if has_prev:
             r["Δ vs prev (bp)"] = A["Δ vs prev (bp)"]
         r.update({"Δ since issue (bp)": A["Δ since issue (bp)"],
@@ -496,12 +539,13 @@ def build(bonds: pd.DataFrame, idx: pd.DataFrame, prev: pd.DataFrame | None, ran
         "ytm_years": "Years to maturity", "mat_bucket": "Maturity bucket", "rating": "Rating", "seniority": "Seniority", "ind4": "ICE industry (lvl 4)",
         "on_list": "On your list", "pricing_date": "Pricing date", "face": "Face ($mn)", "price": "Price",
         "mv": "MV ($mn)", "Share of basket MV": "Share of basket MV", "spread_issue": "Spread at issue (bp)",
-        "oas": "OAS (bp)", "d_issue": "Δ since issue (bp)", "oas_mtd": "OAS MTD chg (bp)",
+        "oas": "OAS (bp)", "d_issue": "Δ since issue (bp)", "oas_mtd": "OAS MTD chg (bp)", "oas_1w": "OAS 1W chg (bp)", "oas_3m": "OAS 3M chg (bp)",
     }
     if prev is not None:
         cols.update({"oas_prev": "OAS prev (bp)", "d_prev": "Δ vs prev (bp)"})
     cols.update({"ytw": "YTW (%)", "dur": "Eff. duration", "mvdur": "MV × Dur ($mn·yr)"})
     bt = bt[list(cols)].rename(columns=cols)
+    bt = bt.drop(columns=[c for c in ("OAS 1W chg (bp)", "OAS 3M chg (bp)") if c in bt and bt[c].isna().all()])
     bt["On your list"] = bt["On your list"].map({True: "Yes", False: ""})
     return iss, summary, bt, rank_by
 
@@ -833,7 +877,8 @@ def write_pdf(path, iss, summary, info):
         if kind == "bp":
             return f"{v:,.0f}"
         if kind == "d":
-            return f"{v:+,.0f}".replace("-", t("−"))
+            v = round(v)
+            return "0" if v == 0 else f"{v:+,.0f}".replace("-", t("−"))
         if kind == "d1":
             v = 0.0 if abs(v) < 0.05 else v
             return f"{v:+,.1f}".replace("-", t("−"))
@@ -879,7 +924,7 @@ def write_pdf(path, iss, summary, info):
                 line.append(num(v, kind) if kind != "txt" else t("" if v is None or (isinstance(v, float) and np.isnan(v)) else v))
                 if kind == "txt":
                     style.append(("ALIGN", (j, i), (j, i), "LEFT"))
-                if kind in ("d", "d1") and isinstance(v, (int, float)) and not np.isnan(v) and v != 0:
+                if kind in ("d", "d1") and isinstance(v, (int, float)) and not np.isnan(v) and round(v, 1 if kind == "d1" else 0) != 0:
                     style.append(("BACKGROUND", (j, i), (j, i), c_red if v > 0 else c_green))
             data.append(line)
         tb = Table(data, colWidths=col_w, repeatRows=1)
@@ -924,16 +969,6 @@ def write_pdf(path, iss, summary, info):
     ABBR = {"Data Center Owner/Operator": "Data centers", "Compute Hardware/Systems": "Compute hardware",
             "Power/Electrical Infrastructure": "Power infra", "Hyperscaler": "Hyperscalers"}
 
-    def wrap_lab(s, n=12):
-        s = ABBR.get(str(s), s)
-        words, out, line = str(s).split(), [], ""
-        for w in words:
-            if len(line) + len(w) + 1 > n and line:
-                out.append(line); line = w
-            else:
-                line = (line + " " + w).strip()
-        out.append(line)
-        return "\n".join(out)
 
     tot = summary["total"].iloc[0]
     vs, rt, ss = summary["vs_index"], summary["rating"], summary["subsector"]
@@ -989,11 +1024,30 @@ def write_pdf(path, iss, summary, info):
         return [first_w] + extra + [rest] * n_rest
 
     prev_spec = [("Δ vs prev (bp)", "Δ prev", "d")] if has_prev else []
+
+    def with_hist(spec, df):
+        """insert 1W / 3M change columns (when present in df) right after the last MTD column"""
+        extra = []
+        for col, hdr in (("AI 1W chg (bp)", "AI 1W"), ("Ex AI 1W chg (bp)", "Ex AI 1W"),
+                         ("OAS 1W chg (bp)", "AI 1W" if "Ex AI 1W chg (bp)" in df else "1W"),
+                         ("Ex AI 1W chg (bp)", None),
+                         ("AI 3M chg (bp)", "AI 3M"), ("Ex AI 3M chg (bp)", "Ex AI 3M"),
+                         ("OAS 3M chg (bp)", "AI 3M" if "Ex AI 3M chg (bp)" in df else "3M")):
+            if hdr and col in df and col not in [c for c, _, _ in extra]:
+                extra.append((col, hdr, "d"))
+        # keep pairs together: AI then Ex AI for 1W, then 3M
+        order = ["AI 1W chg (bp)", "OAS 1W chg (bp)", "Ex AI 1W chg (bp)",
+                 "AI 3M chg (bp)", "OAS 3M chg (bp)", "Ex AI 3M chg (bp)"]
+        extra.sort(key=lambda e: order.index(e[0]))
+        if not extra:
+            return spec
+        last = max(i for i, (c, _, _) in enumerate(spec) if "MTD" in c)
+        return spec[:last + 1] + extra + spec[last + 1:]
     DURC = "MV × Dur ($mn·yr)"
 
     # ---------------- page 1: summary
-    vs_spec = [("Index", "Index", "txt"), ("As of", "As of", "txt"), ("# AI bonds", "# AI bonds", "int"),
-               ("AI weight in index", "AI weight", "pct"), ("AI " + DURC, "AI MV×Dur ($bn·yr)", "bnyr"),
+    vs_spec = [("Index", "Index", "txt"), ("As of", "As of", "txt"), ("# AI bonds", "# bonds", "int"),
+               ("AI weight in index", "Wt in index", "pct"), ("AI " + DURC, "AI MV×Dur ($bn·yr)", "bnyr"),
                ("AI OAS (bp)", "AI OAS", "bp"), ("Index ex AI OAS (bp)", "Ex AI OAS", "bp"),
                ("AI − ex AI (bp)", "AI − ex AI", "d"), ("AI MTD chg (bp)", "AI MTD", "d"),
                ("Ex AI MTD chg (bp)", "Ex AI MTD", "d")]
@@ -1010,28 +1064,39 @@ def write_pdf(path, iss, summary, info):
                (DURC, "MV×Dur ($bn·yr)", "bnyr"),
                ("OAS (bp)", "OAS", "bp"), ("OAS MTD chg (bp)", "MTD", "d")] + prev_spec + \
               [("Δ since issue (bp)", "Δ since issue", "d"), ("Eff. duration", "Dur.", "x2")]
-    left = [Paragraph("AI bonds vs index ex AI", sty["h"]),
-            table(vs, vs_spec, fit(30, len(vs_spec) - 2, [46]), font_size=7.8, pad=3.9),
-            Paragraph(t("By rating (AAA → CCC) · vs index ex AI, same rating"), sty["h"]),
-            table(rt, rt_spec, fit(36, len(rt_spec) - 1), font_size=7.8, pad=3.9),
-            Paragraph(t("By subsector — IG then HY · weight = % of index"), sty["h"]),
-            table(ss, ss_spec, fit(18, len(ss_spec) - 2, [112]), total_col="Subsector", font_size=7.8, pad=3.9)]
+    vs_spec, rt_spec, ss_spec = with_hist(vs_spec, vs), with_hist(rt_spec, rt), with_hist(ss_spec, ss)
+    has_hist = any(("1W" in c or "3M" in c) for c in rt.columns)
+    if has_hist:                       # more columns -> give the tables more width, charts a bit narrower
+        cw = 2.15
+        CHART_W = 2 * (cw * 72 + 4)
+        LW = W - CHART_W - 10
+    AVAIL = landscape(A4)[1] - 22 * mm - 34          # page height - margins - title
+    for fs, pad, GAP1 in ((7.8, 3.9, 20), (7.6, 3.2, 16), (7.4, 2.6, 12), (7.2, 2.1, 10), (7.0, 1.7, 8),
+                          (6.8, 1.4, 6)):
+        left = [Paragraph("AI bonds vs index ex AI", sty["h"]),
+                table(vs, vs_spec, fit(30, len(vs_spec) - 2, [46]), font_size=fs, pad=pad),
+                Paragraph(t("By rating (AAA → CCC) · vs index ex AI, same rating"), sty["h"]),
+                table(rt, rt_spec, fit(38, len(rt_spec) - 1), font_size=fs, pad=pad),
+                Paragraph(t("By subsector — IG then HY · weight = % of index"), sty["h"]),
+                table(ss, ss_spec, fit(18, len(ss_spec) - 2, [104 if has_hist else 112]),
+                      total_col="Subsector", font_size=fs, pad=pad)]
+        if left_height(left, GAP1) <= AVAIL:
+            break
 
     def lab_cls(df, col):
         return [f"{c} · {ABBR.get(x, x)}" for c, x in zip(df["Class"], df[col])]
 
     ss_c = ss[~ss["Subsector"].astype(str).str.startswith("Total")]
-    GAP1 = 20
     chh1 = (left_height(left, GAP1) - 2 * 3) / 2 / 72   # 2 chart rows, 3pt padding each
     charts1 = [
         bar_png(list(vs["Index"]), [vs["AI OAS (bp)"], vs["Index ex AI OAS (bp)"]], [RED, GREY],
-                "OAS: AI (red) vs index ex AI (grey)", cw, chh1),
+                "OAS: AI (red) vs ex AI (grey)", cw, chh1),
         bar_png(list(rt["Rating"]), [rt["AI OAS (bp)"], rt["Index ex AI OAS (bp)"]], [RED, GREY],
-                "OAS by rating: AI (red) vs ex AI (grey)", cw, chh1),
+                "OAS by rating: AI vs ex AI", cw, chh1),
         bar_png(list(rt["Rating"]), [rt[rk]] if rk in rt else [rt["OAS MTD chg (bp)"]], [RED],
                 t(f"{rk_short} by rating"), cw, chh1),
         bar_png(lab_cls(ss_c, "Subsector"), [ss_c[rk]] if rk in ss_c else [ss_c["OAS (bp)"]], [RED],
-                t(f"{rk_short} by subsector (IG · / HY ·)"), cw, chh1, rot=35, fs=6.5),
+                t(f"{rk_short} by subsector"), cw, chh1, rot=35, fs=6.5),
     ]
     story.append(Spacer(1, 4))
     story.append(two_col(left, charts1, gap=GAP1))
@@ -1045,7 +1110,7 @@ def write_pdf(path, iss, summary, info):
         story.append(Spacer(1, 4))
         mt_spec = [("Class", "", "txt"), ("Maturity", "Maturity", "txt"), ("# issuers", "# iss.", "int"),
                    ("# bonds", "# bonds", "int"), ("Weight in index", "Wt in index", "pct2"),
-                   (DURC, "MV×Dur ($bn·yr)", "bnyr"), ("Share of MV × Dur", "Share MV×Dur", "pct"),
+                   (DURC, "MV×Dur ($bn·yr)", "bnyr"),
                    ("AI OAS (bp)", "AI OAS", "bp"), ("Index ex AI OAS (bp)", "Ex AI OAS", "bp"),
                    ("AI − ex AI (bp)", "AI − ex AI", "d"), ("OAS MTD chg (bp)", "AI MTD", "d"),
                    ("Ex AI MTD chg (bp)", "Ex AI MTD", "d")] + prev_spec + \
@@ -1086,7 +1151,7 @@ def write_pdf(path, iss, summary, info):
                          W / 72, 2.3, rot=40, fs=7))
     is_spec = [("Rank", "#", "int"), ("Short name", "Issuer", "txt"), ("Subsector", "Subsector", "txt"),
                ("Class", "Class", "txt"), ("Rating (most MV)", "Rating", "txt"), ("# bonds", "# bonds", "int"),
-               ("MV ($mn)", "MV ($mn)", "mv"), (DURC, "MV×Dur ($bn·yr)", "bnyr"),
+               ("Face ($mn)", "Face ($mn)", "mv"), ("MV ($mn)", "MV ($mn)", "mv"), (DURC, "MV×Dur ($bn·yr)", "bnyr"),
                ("Weight in index", "Wt in index", "pct2"), ("OAS (bp)", "OAS", "bp"),
                ("# bonds w/ issue spread", "# w/ issue spread", "int"), ("Spread at issue (bp)", "Spread at issue", "bp"),
                ("Δ since issue (bp)", "Δ since issue", "d"), ("OAS MTD chg (bp)", "MTD", "d")] + prev_spec + \
