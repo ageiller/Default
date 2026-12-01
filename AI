@@ -74,6 +74,7 @@ HY_FILE = "US_Index.xlsx"         # ICE H0A0 export (US HY)
 ISSUERS_FILE = "AI_issuers.xlsx"  # AI issuer list, one sheet 'IG' and one sheet 'HY'
 PREV_FILES = []                   # optional: older exports in FOLDER for "Δ vs prev", e.g. ["US_IG_prev.xlsx"]
 OUTPUT_FOLDER = None              # None = write the report into FOLDER
+PDF_ENGINE = "matplotlib"         # "matplotlib" (no extra install) or "reportlab" (if installed)
 # =============================================================================================
 
 # --------------------------------------------------------------------------- index loading
@@ -836,7 +837,7 @@ def _pdf_font():
     return "Helvetica", "Helvetica-Bold", False
 
 
-def write_pdf(path, iss, summary, info):
+def write_pdf_reportlab(path, iss, summary, info):
     import io
 
     import matplotlib
@@ -890,6 +891,8 @@ def write_pdf(path, iss, summary, info):
             return f"{v:.1%}"
         if kind == "pct2":
             return f"{v:.2%}"
+        if kind == "y2":
+            return f"{v:.2f}"
         if kind == "x2":
             return f"{v:.1f}"
         if kind == "int":
@@ -1153,6 +1156,7 @@ def write_pdf(path, iss, summary, info):
                ("Class", "Class", "txt"), ("Rating (most MV)", "Rating", "txt"), ("# bonds", "# bonds", "int"),
                ("Face ($mn)", "Face ($mn)", "mv"), ("MV ($mn)", "MV ($mn)", "mv"), (DURC, "MV×Dur ($bn·yr)", "bnyr"),
                ("Weight in index", "Wt in index", "pct2"), ("OAS (bp)", "OAS", "bp"),
+               ("YTW (%)", "YTW (%)", "y2"),
                ("# bonds w/ issue spread", "# w/ issue spread", "int"), ("Spread at issue (bp)", "Spread at issue", "bp"),
                ("Δ since issue (bp)", "Δ since issue", "d"), ("OAS MTD chg (bp)", "MTD", "d")] + prev_spec + \
               [("Eff. duration", "Dur.", "x2")]
@@ -1178,6 +1182,377 @@ def write_pdf(path, iss, summary, info):
     doc = SimpleDocTemplate(str(path), pagesize=landscape(A4), leftMargin=12 * mm, rightMargin=12 * mm,
                             topMargin=11 * mm, bottomMargin=11 * mm, title="AI credit spread monitor")
     doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
+
+
+# --------------------------------------------------------------------------- PDF report (matplotlib only)
+def write_pdf_mpl(path, iss, summary, info):
+    """Same 3-page report as the reportlab version, drawn with matplotlib only (PdfPages).
+    Everything is laid out in points on an A4-landscape page (842 x 595 pt)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+    from matplotlib.patches import Rectangle
+
+    plt.rcParams.update({"font.family": "DejaVu Sans", "pdf.fonttype": 42})   # DejaVu ships with matplotlib (has Δ − →)
+    PW, PH = 842.0, 595.0                     # A4 landscape in points
+    ML, MR, MT, MB = 34.0, 34.0, 31.0, 31.0   # margins (12 mm / 11 mm)
+    W = PW - ML - MR
+    RED, GREY, NAVY = "#C00000", "#A6A6A6", "#1F3864"
+    FILL_POS, FILL_NEG, FILL_TOT, LINE = "#F8CBAD", "#C6EFCE", "#F2F2F2", "#BFBFBF"
+    rk = RANK_COL[info["rank_by"]]
+    rk_short = rk.replace(" (bp)", "")
+
+    # ---------- number formatting (identical to the reportlab version)
+    def num(v, kind):
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            return ""
+        if kind == "bp":
+            return f"{v:,.0f}"
+        if kind == "d":
+            v = round(v)
+            return "0" if v == 0 else f"{v:+,.0f}".replace("-", "−")
+        if kind == "d1":
+            v = 0.0 if abs(v) < 0.05 else v
+            return f"{v:+,.1f}".replace("-", "−")
+        if kind == "mv":
+            return f"{v:,.0f}"
+        if kind == "bnyr":
+            return f"{v / 1000:,.0f}"
+        if kind == "pct":
+            return f"{v:.1%}"
+        if kind == "pct2":
+            return f"{v:.2%}"
+        if kind == "y2":
+            return f"{v:.2f}"
+        if kind == "x2":
+            return f"{v:.1f}"
+        if kind == "int":
+            return f"{int(v)}"
+        return str(v)
+
+    # ---------- page helpers (coordinates: x from left, y from TOP, in points)
+    pages = []
+
+    def new_page(title):
+        fig = plt.figure(figsize=(PW / 72, PH / 72))
+        fig.add_artist(plt.Line2D([ML / PW, 1 - MR / PW], [1 - 22.7 / PH] * 2, color=RED, lw=2))
+        fig.text(ML / PW, 7 * 2.835 / PH, f"AI credit spread monitor · generated {datetime.now():%Y-%m-%d %H:%M}",
+                 fontsize=6.5, color="#7F7F7F")
+        fig.text(1 - MR / PW, 7 * 2.835 / PH, str(len(pages) + 1), fontsize=6.5, color="#7F7F7F", ha="right")
+        fig.text(ML / PW, 1 - (MT + 15) / PH, title, fontsize=15, fontweight="bold", color=NAVY)
+        pages.append(fig)
+        return fig, MT + 26          # first free y below the title
+
+    def rect(fig, x, y, w, h, color, lw=0, ec=None):
+        fig.add_artist(Rectangle((x / PW, 1 - (y + h) / PH), w / PW, h / PH, transform=fig.transFigure,
+                                 facecolor=color, edgecolor=ec or color, lw=lw))
+
+    def hline(fig, x0, x1, y, color=LINE, lw=0.35):
+        fig.add_artist(plt.Line2D([x0 / PW, x1 / PW], [1 - y / PH] * 2, color=color, lw=lw))
+
+    def text(fig, x, y, s, fs, ha="left", bold=False, color="black", va="center"):
+        fig.text(x / PW, 1 - y / PH, s, fontsize=fs, ha=ha, va=va, color=color,
+                 fontweight="bold" if bold else "normal")
+
+    def heading(fig, x, y, s):
+        text(fig, x, y + 6, s, 9, bold=True, color=NAVY)
+        return y + 14
+
+    from matplotlib.font_manager import FontProperties
+    from matplotlib.textpath import TextPath
+    _fp = {False: FontProperties(family="DejaVu Sans"), True: FontProperties(family="DejaVu Sans", weight="bold")}
+
+    def tw_pt(s, fs, bold=False):
+        """exact rendered width of a string in points"""
+        s = str(s)
+        return TextPath((0, 0), s, size=fs, prop=_fp[bold]).get_extents().width if s.strip() else 0.0
+
+    def fit_text(s, width, fs, bold=False):
+        s = str(s)
+        if tw_pt(s, fs, bold) <= width:
+            return s
+        while len(s) > 1 and tw_pt(s + "…", fs, bold) > width:
+            s = s[:-1]
+        return s + "…"
+
+    def header_lines(spec, widths, fs):
+        out = []
+        for (_, h, _), w in zip(spec, widths):
+            words, lines, cur = str(h).split(), [], ""
+            for wd in words:
+                cand = (cur + " " + wd).strip()
+                if cur and tw_pt(cand, fs, True) > w - 4:
+                    lines.append(cur)
+                    cur = wd
+                else:
+                    cur = cand
+            lines.append(cur)
+            out.append(lines)
+        return out
+
+    def table_height(df, spec, widths, fs, pad):
+        hl = header_lines(spec, widths, fs - 0.5)
+        hdr_h = max(len(l) for l in hl) * (fs + 0.5) + 2 * pad
+        row_h = fs * 1.25 + 2 * pad
+        return hdr_h + len(df) * row_h
+
+    def draw_table(fig, x, y, df, spec, widths, fs=7, pad=1.6, total_col=None, y_max=None, cont=None):
+        """Draw a table at (x, y-from-top). Returns (fig, y_after). If y_max is given and rows run past it,
+        cont() is called to open a new page (returns fig, y) and the header is repeated."""
+        hl = header_lines(spec, widths, fs - 0.5)
+        nl = max(len(l) for l in hl)
+        hdr_h = nl * (fs + 0.5) + 2 * pad
+        row_h = fs * 1.25 + 2 * pad
+        tw = sum(widths)
+
+        def draw_header(fig, y):
+            rect(fig, x, y, tw, hdr_h, NAVY)
+            cx = x
+            for lines, w in zip(hl, widths):
+                f_ = fs - 0.5                       # shrink a header whose longest word is wider than its column
+                while f_ > fs - 2.5 and max(tw_pt(l, f_, True) for l in lines) > w - 3:
+                    f_ -= 0.25
+                text(fig, cx + w / 2, y + hdr_h / 2, "\n".join(lines), f_, ha="center", bold=True, color="white")
+                cx += w
+            return y + hdr_h
+
+        y = draw_header(fig, y)
+        prev_cls = None
+        for _, row in df.iterrows():
+            vals = row.to_dict()
+            if y_max is not None and y + row_h > y_max and cont is not None:
+                fig, y = cont()
+                y = draw_header(fig, y)
+            is_tot = bool(total_col) and str(vals.get(total_col, "")).startswith("Total")
+            if total_col and "Class" in vals:
+                if vals["Class"] == prev_cls and not is_tot:
+                    vals["Class"] = ""
+                else:
+                    prev_cls = vals["Class"]
+            if is_tot:
+                rect(fig, x, y, tw, row_h, FILL_TOT)
+            cx = x
+            for (col, _, kind), w in zip(spec, widths):
+                v = vals.get(col)
+                if kind in ("d", "d1") and isinstance(v, (int, float, np.floating)) and not pd.isna(v) \
+                        and round(float(v), 1 if kind == "d1" else 0) != 0:
+                    rect(fig, cx, y, w, row_h, FILL_POS if v > 0 else FILL_NEG)
+                if kind == "txt":
+                    s, f_ = ("" if v is None or (isinstance(v, float) and np.isnan(v)) else str(v)), fs
+                    while s and f_ > fs - 1.5 and tw_pt(s, f_, is_tot) > w - 6:   # shrink long labels a little first
+                        f_ -= 0.25
+                    s = fit_text(s, w - 6, f_, is_tot) if s else s
+                    text(fig, cx + 3, y + row_h / 2, s, f_, bold=is_tot)
+                else:
+                    text(fig, cx + w - 3, y + row_h / 2, num(v, kind), fs, ha="right", bold=is_tot)
+                cx += w
+            y += row_h
+            hline(fig, x, x + tw, y, color="#7F7F7F" if is_tot else LINE, lw=0.6 if is_tot else 0.35)
+        return fig, y
+
+    def bar_chart(fig, x, y, w, h, cats, series, colors_, title_, rot=0, fs=7, labels=True):
+        """Column chart inside the box (x, y, w, h) in points; same style as the reportlab version."""
+        bottom_pad = 14 + (24 if rot else 0)
+        ax = fig.add_axes([(x + 30) / PW, 1 - (y + h - bottom_pad) / PH, (w - 36) / PW, (h - 18 - bottom_pad) / PH])
+        n = len(series)
+        width = 0.8 / n
+        xs = np.arange(len(cats))
+        signed = "Δ" in title_ or "chg" in title_.lower() or "MTD" in title_
+        for k, (vals, col) in enumerate(zip(series, colors_)):
+            vals = np.array([np.nan if v is None else v for v in vals], dtype=float)
+            pos = xs - 0.4 + width * (k + 0.5)
+            bars = ax.bar(pos, np.nan_to_num(vals), width * 0.92, color=col)
+            if labels:
+                neg = np.nanmin(vals) < 0 if np.isfinite(vals).any() else False
+                for b_, v in zip(bars, vals):
+                    if np.isnan(v):
+                        continue
+                    txt = f"{v:+.0f}" if (neg or signed) else f"{v:.0f}"
+                    ax.annotate(txt, (b_.get_x() + b_.get_width() / 2, v), xytext=(0, 2 if v >= 0 else -2),
+                                textcoords="offset points", ha="center", va="bottom" if v >= 0 else "top",
+                                fontsize=fs - 1, color="#333333")
+        ax.set_xticks(xs)
+        ax.set_xticklabels([str(c) for c in cats], rotation=rot, ha="right" if rot else "center", fontsize=fs - 0.5)
+        ax.set_title(title_, fontsize=fs + 1.5, fontweight="bold", color=NAVY, loc="left", pad=4)
+        ax.axhline(0, color="#7F7F7F", lw=0.6)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.spines["left"].set_color(LINE)
+        ax.spines["bottom"].set_visible(False)
+        ax.tick_params(axis="y", labelsize=fs - 1, colors="#595959", length=0)
+        ax.tick_params(axis="x", length=0)
+        ax.set_ylabel("bp", fontsize=fs - 1, color="#595959")
+        ax.margins(y=0.15)
+        return ax
+
+    ABBR = {"Data Center Owner/Operator": "Data centers", "Compute Hardware/Systems": "Compute hardware",
+            "Power/Electrical Infrastructure": "Power infra", "Hyperscaler": "Hyperscalers"}
+    vs, rt, ss = summary["vs_index"], summary["rating"], summary["subsector"]
+    has_prev = "Δ vs prev (bp)" in summary["total"].columns
+    prev_spec = [("Δ vs prev (bp)", "Δ prev", "d")] if has_prev else []
+    DURC = "MV × Dur ($mn·yr)"
+
+    def with_hist(spec, df):
+        extra = []
+        for col, hdr in (("AI 1W chg (bp)", "AI 1W"), ("Ex AI 1W chg (bp)", "Ex AI 1W"),
+                         ("OAS 1W chg (bp)", "AI 1W" if "Ex AI 1W chg (bp)" in df else "1W"),
+                         ("AI 3M chg (bp)", "AI 3M"), ("Ex AI 3M chg (bp)", "Ex AI 3M"),
+                         ("OAS 3M chg (bp)", "AI 3M" if "Ex AI 3M chg (bp)" in df else "3M")):
+            if col in df and col not in [c for c, _, _ in extra]:
+                extra.append((col, hdr, "d"))
+        order = ["AI 1W chg (bp)", "OAS 1W chg (bp)", "Ex AI 1W chg (bp)",
+                 "AI 3M chg (bp)", "OAS 3M chg (bp)", "Ex AI 3M chg (bp)"]
+        extra.sort(key=lambda e: order.index(e[0]))
+        if not extra:
+            return spec
+        last = max(i for i, (c, _, _) in enumerate(spec) if "MTD" in c)
+        return spec[:last + 1] + extra + spec[last + 1:]
+
+    # ================================================================ page 1: summary + 4 charts
+    vs_spec = [("Index", "Index", "txt"), ("As of", "As of", "txt"), ("# AI bonds", "# bonds", "int"),
+               ("AI weight in index", "Wt in index", "pct"), ("AI " + DURC, "AI MV×Dur ($bn·yr)", "bnyr"),
+               ("AI OAS (bp)", "AI OAS", "bp"), ("Index ex AI OAS (bp)", "Ex AI OAS", "bp"),
+               ("AI − ex AI (bp)", "AI − ex AI", "d"), ("AI MTD chg (bp)", "AI MTD", "d"),
+               ("Ex AI MTD chg (bp)", "Ex AI MTD", "d")]
+    if has_prev:
+        vs_spec += [("AI Δ vs prev (bp)", "AI Δ prev", "d"), ("Ex AI Δ vs prev (bp)", "Ex AI Δ prev", "d")]
+    rt_spec = [("Rating", "Rating", "txt"), ("# issuers", "# iss.", "int"), ("# bonds", "# bonds", "int"),
+               ("Weight in index", "Wt in index", "pct2"), (DURC, "MV×Dur ($bn·yr)", "bnyr"),
+               ("AI OAS (bp)", "AI OAS", "bp"), ("Index ex AI OAS (bp)", "Ex AI OAS", "bp"),
+               ("AI − ex AI (bp)", "AI − ex AI", "d"), ("OAS MTD chg (bp)", "AI MTD", "d"),
+               ("Ex AI MTD chg (bp)", "Ex AI MTD", "d")] + prev_spec + [("Δ since issue (bp)", "Δ since issue", "d")]
+    ss_spec = [("Class", "", "txt"), ("Subsector", "Subsector", "txt"), ("# issuers", "# iss.", "int"),
+               ("# bonds", "# bonds", "int"), ("Weight in index", "Wt in index", "pct2"),
+               (DURC, "MV×Dur ($bn·yr)", "bnyr"), ("OAS (bp)", "OAS", "bp"), ("OAS MTD chg (bp)", "MTD", "d")] + \
+              prev_spec + [("Δ since issue (bp)", "Δ since issue", "d"), ("Eff. duration", "Dur.", "x2")]
+    vs_spec, rt_spec, ss_spec = with_hist(vs_spec, vs), with_hist(rt_spec, rt), with_hist(ss_spec, ss)
+    has_hist = any(("1W" in c or "3M" in c) for c in rt.columns)
+
+    cw = (2.15 if has_hist else 2.6) * 72 + 4          # one chart column (pt)
+    CHART_W = 2 * cw
+    LW = W - CHART_W - 10                               # width for the tables
+
+    def fit(first_w, n_rest, extra=None):
+        extra = extra or []
+        rest = (LW - first_w - sum(extra)) / n_rest
+        return [first_w] + extra + [rest] * n_rest
+
+    w_vs = fit(30, len(vs_spec) - 2, [56])
+    w_rt = fit(38, len(rt_spec) - 1)
+    w_ss = fit(19, len(ss_spec) - 2, [108 if has_hist else 118])
+
+    fig, y0 = new_page("AI issuers — credit spread monitor")
+    y0 += 4
+    avail = PH - MB - y0 - 10          # keep clear of the footer
+    for fs, pad, gap in ((8.0, 4.8, 24), (8.0, 4.3, 22), (7.8, 3.9, 20), (7.6, 3.2, 16), (7.4, 2.6, 12), (7.2, 2.1, 10), (7.0, 1.7, 8),
+                         (6.8, 1.4, 6)):
+        total_h = (3 * 14 + 2 * gap + table_height(vs, vs_spec, w_vs, fs, pad)
+                   + table_height(rt, rt_spec, w_rt, fs, pad) + table_height(ss, ss_spec, w_ss, fs, pad))
+        if total_h <= avail:
+            break
+    y = heading(fig, ML, y0, "AI bonds vs index ex AI")
+    fig, y = draw_table(fig, ML, y, vs, vs_spec, w_vs, fs, pad)
+    y = heading(fig, ML, y + gap, "By rating (AAA → CCC) · vs index ex AI, same rating")
+    fig, y = draw_table(fig, ML, y, rt, rt_spec, w_rt, fs, pad)
+    y = heading(fig, ML, y + gap, "By subsector — IG then HY · weight = % of index")
+    fig, y = draw_table(fig, ML, y, ss, ss_spec, w_ss, fs, pad, total_col="Subsector")
+    left_bottom = y
+
+    # 2 x 2 charts, sized so they end level with the last table
+    ss_c = ss[~ss["Subsector"].astype(str).str.startswith("Total")]
+    xc = ML + W - CHART_W
+    chh = (left_bottom - y0) / 2
+    lab_ss = [f"{c} · {ABBR.get(s_, s_)}" for c, s_ in zip(ss_c["Class"], ss_c["Subsector"])]
+    bar_chart(fig, xc, y0, cw, chh, list(vs["Index"]), [vs["AI OAS (bp)"], vs["Index ex AI OAS (bp)"]],
+              [RED, GREY], "OAS: AI (red) vs ex AI (grey)")
+    bar_chart(fig, xc + cw, y0, cw, chh, list(rt["Rating"]), [rt["AI OAS (bp)"], rt["Index ex AI OAS (bp)"]],
+              [RED, GREY], "OAS by rating: AI vs ex AI")
+    bar_chart(fig, xc, y0 + chh, cw, chh, list(rt["Rating"]),
+              [rt[rk]] if rk in rt else [rt["OAS MTD chg (bp)"]], [RED], f"{rk_short} by rating")
+    bar_chart(fig, xc + cw, y0 + chh, cw, chh, lab_ss,
+              [ss_c[rk]] if rk in ss_c else [ss_c["OAS (bp)"]], [RED], f"{rk_short} by subsector", rot=35, fs=6.5)
+
+    # ================================================================ page 2: maturity buckets
+    mt = summary.get("maturity", pd.DataFrame())
+    if not mt.empty:
+        fig, y = new_page("Maturity profile — IG and HY")
+        y += 4
+        mt_spec = [("Class", "", "txt"), ("Maturity", "Maturity", "txt"), ("# issuers", "# iss.", "int"),
+                   ("# bonds", "# bonds", "int"), ("Weight in index", "Wt in index", "pct2"),
+                   (DURC, "MV×Dur ($bn·yr)", "bnyr"),
+                   ("AI OAS (bp)", "AI OAS", "bp"), ("Index ex AI OAS (bp)", "Ex AI OAS", "bp"),
+                   ("AI − ex AI (bp)", "AI − ex AI", "d"), ("OAS MTD chg (bp)", "AI MTD", "d"),
+                   ("Ex AI MTD chg (bp)", "Ex AI MTD", "d")] + prev_spec + \
+                  [("Δ since issue (bp)", "Δ since issue", "d"), ("Eff. duration", "Dur.", "x2")]
+        mt_spec = with_hist(mt_spec, mt)
+        fw = (W - 30 - 60) / (len(mt_spec) - 2)
+        w_mt = [30, 60] + [fw] * (len(mt_spec) - 2)
+        for cl in ["IG", "HY"]:
+            m = mt[mt["Class"] == cl]
+            if m.empty:
+                continue
+            y = heading(fig, ML, y, f"{cl} — by maturity")
+            fig, y = draw_table(fig, ML, y, m, mt_spec, w_mt, 7, 1.6, total_col="Maturity")
+            y += 8
+        rows_ = []
+        for cl in ["IG", "HY"]:
+            m = mt[(mt["Class"] == cl) & ~mt["Maturity"].astype(str).str.startswith("Total")]
+            if m.empty:
+                continue
+            row_ = [(list(m["Maturity"]), [m["AI OAS (bp)"], m["Index ex AI OAS (bp)"]], [RED, GREY],
+                     f"{cl} OAS: AI (red) vs ex AI (grey)")]
+            if rk in m and rk != "OAS MTD chg (bp)":
+                row_.append((list(m["Maturity"]), [m[rk]], [RED], f"{cl} {rk_short} by maturity"))
+            row_.append((list(m["Maturity"]), [m["OAS MTD chg (bp)"]], [RED], f"{cl} OAS MTD change by maturity"))
+            rows_.append(row_)
+        if rows_:
+            c3 = W / 3
+            rh = (PH - MB - y) / len(rows_)          # charts fill the rest of the page
+            for i, row_ in enumerate(rows_):
+                for j, (cats, ser, cols, ttl) in enumerate(row_):
+                    bar_chart(fig, ML + j * c3, y + i * rh, c3, rh, cats, ser, cols, ttl)
+
+    # ================================================================ page 3: issuer ranking
+    fig, y = new_page(f"Issuer ranking — {rk_short}, widest → tightest")
+    ranked = iss[iss[rk].notna()]
+    bar_chart(fig, ML, y, W, 2.3 * 72, list(ranked["Short name"]), [ranked[rk]], [RED],
+              f"{rk_short} by issuer (bp)", rot=40, fs=7)
+    y += 2.3 * 72 + 4
+    is_spec = [("Rank", "#", "int"), ("Short name", "Issuer", "txt"), ("Subsector", "Subsector", "txt"),
+               ("Class", "Class", "txt"), ("Rating (most MV)", "Rating", "txt"), ("# bonds", "# bonds", "int"),
+               ("Face ($mn)", "Face ($mn)", "mv"), ("MV ($mn)", "MV ($mn)", "mv"), (DURC, "MV×Dur ($bn·yr)", "bnyr"),
+               ("Weight in index", "Wt in index", "pct2"), ("OAS (bp)", "OAS", "bp"), ("YTW (%)", "YTW (%)", "y2"),
+               ("# bonds w/ issue spread", "# w/ issue spread", "int"), ("Spread at issue (bp)", "Spread at issue", "bp"),
+               ("Δ since issue (bp)", "Δ since issue", "d"), ("OAS MTD chg (bp)", "MTD", "d")] + prev_spec + \
+              [("Eff. duration", "Dur.", "x2")]
+    is_spec = [s_ for s_ in is_spec if s_[0] in iss.columns]
+    iss2 = iss.copy()
+    iss2["Subsector"] = iss2["Subsector"].fillna("")
+    fixed = {"#": 18, "Issuer": 100, "Subsector": 112, "Class": 30}
+    rest = (W - sum(fixed.values())) / (len(is_spec) - len(fixed))
+    widths_ = [fixed.get(h, rest) for _, h, _ in is_spec]
+    draw_table(fig, ML, y, iss2, is_spec, widths_, fs=6.6, pad=1.6, y_max=PH - MB,
+               cont=lambda: new_page(f"Issuer ranking (continued)"))
+
+    with PdfPages(str(path)) as pdf:
+        d = pdf.infodict()
+        d["Title"] = "AI credit spread monitor"
+        for f_ in pages:
+            pdf.savefig(f_)
+            plt.close(f_)
+
+
+def write_pdf(path, iss, summary, info):
+    """Write the PDF report with the engine chosen in SETTINGS (PDF_ENGINE)."""
+    engine = str(PDF_ENGINE).lower()
+    if engine == "reportlab":
+        try:
+            import reportlab  # noqa: F401
+            return write_pdf_reportlab(path, iss, summary, info)
+        except ImportError:
+            print("  reportlab not installed — using matplotlib for the PDF")
+    return write_pdf_mpl(path, iss, summary, info)
 
 
 # --------------------------------------------------------------------------- main
