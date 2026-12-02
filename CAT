@@ -1,0 +1,412 @@
+"""
+Multi-asset CTA / trend-following model
+=======================================
+
+Usage:
+    python cta_model.py <input.xlsx> <output.xlsx>
+
+Input workbook
+--------------
+  Equity, FI, FX, Commo : column A = Date, then one column per instrument (back-adjusted futures prices)
+  CDX                   : column A = Date, then one column per index (5y spread, in bp)
+  Benchmark             : column A = Date, then the index to track (first column used, e.g. SG Trend Index)
+  Meta   (optional)     : Instrument | AssetClass | Type (price/spread) | CostBps | HardCap | SpreadDuration
+  Params (optional)     : Parameter | Value   -> overrides any key of DEFAULT_PARAMS
+
+Model (Signal 5 from jshellen/CTA-strategies, with corrections)
+------------------------------------------------------------------
+  1. Signal  : EWMA crossovers (8/24, 16/48, 32/96), decay (n-1)/n, recursive EWMA.
+               Normalised by the EWMA std of daily PRICE CHANGES (notebook/paper use std of price level),
+               then by its own 252d std, capped at +/-1, averaged across the three speeds.
+  2. Vol     : blended EWMA vol of returns (70% fast, 30% long-run average of fast).
+  3. Leverage: ONE vol scaling  L = min(C_t, target / vol),
+               C_t = min(hard cap, expanding 75th pct of target/vol), with a minimum history.
+  4. Weights : asset-class risk budgets, split equally across live instruments in the class.
+  5. Portfolio vol target with an ex-ante EWMA covariance matrix (correlated trends are scaled down).
+  6. Daily rebalancing with a no-trade buffer, transaction costs per asset class.
+  7. Benchmark comparison on weekly returns with ROLLING ex-ante vol matching (no look-ahead),
+     in-sample / out-of-sample split, NNLS calibration of speeds and asset-class sleeves.
+"""
+import sys
+import numpy as np
+import pandas as pd
+from scipy.optimize import nnls
+
+ASSET_CLASSES = ["Equity", "FI", "FX", "Commo", "CDX"]
+
+DEFAULT_PARAMS = {
+    # Signal 5
+    "speed_short": "8,16,32",
+    "speed_long": "24,48,96",
+    "price_vol_span": 63,          # EWMA span for std of daily price changes (normalisation step d)
+    "signal_norm_window": 252,     # rolling window for the 2nd standardisation (step e)
+    "signal_cap": 1.0,
+    # Volatility
+    "vol_fast_span": 35,
+    "vol_slow_window": 1250,
+    "vol_fast_weight": 0.70,
+    # Leverage / C_t
+    "inst_vol_target": 0.10,
+    "ct_percentile": 0.75,
+    "ct_min_history": 252,
+    "hardcap_Equity": 4.0, "hardcap_FI": 4.0, "hardcap_FX": 4.0, "hardcap_Commo": 4.0, "hardcap_CDX": 3.0,
+    # Risk budgets (must sum to 1)
+    "budget_Equity": 0.25, "budget_FI": 0.30, "budget_FX": 0.20, "budget_Commo": 0.15, "budget_CDX": 0.10,
+    # Portfolio
+    "port_vol_target": 0.10,
+    "cov_halflife": 60,
+    "max_port_scaler": 10.0,     # cap on the portfolio scaler k (k also acts as diversification multiplier)
+    # Trading
+    "buffer": 0.10,
+    "cost_Equity": 1.0, "cost_FI": 0.5, "cost_FX": 2.0, "cost_Commo": 3.0, "cost_CDX": 1.0,   # bps of notional traded
+    # Data
+    "cdx_spread_duration": 4.5,
+    "ffill_limit": 5,
+    # Comparison
+    "is_fraction": 0.60,
+    "vm_window_weeks": 52,
+    "flip_max_vols": 50,           # flip levels further than this (in daily vols) are left blank
+}
+
+
+# ----------------------------------------------------------------------------------------------
+# 1. Load
+# ----------------------------------------------------------------------------------------------
+def _read_sheet(xl, name):
+    df = xl.parse(name)
+    df = df.rename(columns={df.columns[0]: "Date"})
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df = df.dropna(subset=["Date"]).set_index("Date").sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+    df = df.apply(pd.to_numeric, errors="coerce")
+    df = df.dropna(axis=1, how="all")
+    df.columns = [str(c).strip() for c in df.columns]
+    return df
+
+
+def load_inputs(path):
+    xl = pd.ExcelFile(path)
+    sheets = {s.strip(): s for s in xl.sheet_names}
+    p = dict(DEFAULT_PARAMS)
+    if "Params" in sheets:
+        pr = xl.parse(sheets["Params"])
+        for _, row in pr.iterrows():
+            k, v = str(row.iloc[0]).strip(), row.iloc[1]
+            if k in p and pd.notna(v):
+                p[k] = type(DEFAULT_PARAMS[k])(v) if not isinstance(DEFAULT_PARAMS[k], str) else str(v)
+
+    frames, meta_rows = [], []
+    for ac in ASSET_CLASSES:
+        if ac not in sheets:
+            print(f"  warning: sheet {ac} not found, skipped")
+            continue
+        df = _read_sheet(xl, sheets[ac])
+        frames.append(df)
+        for c in df.columns:
+            meta_rows.append({"Instrument": c, "AssetClass": ac,
+                              "Type": "spread" if ac == "CDX" else "price",
+                              "CostBps": p[f"cost_{ac}"], "HardCap": p[f"hardcap_{ac}"],
+                              "SpreadDuration": p["cdx_spread_duration"] if ac == "CDX" else np.nan})
+    meta = pd.DataFrame(meta_rows).set_index("Instrument")
+    if "Meta" in sheets:
+        mo = xl.parse(sheets["Meta"])
+        mo["Instrument"] = mo["Instrument"].astype(str).str.strip()
+        for _, row in mo.iterrows():
+            if row["Instrument"] in meta.index:
+                for col in ["Type", "CostBps", "HardCap", "SpreadDuration"]:
+                    if col in mo.columns and pd.notna(row[col]):
+                        meta.loc[row["Instrument"], col] = row[col]
+
+    raw = pd.concat(frames, axis=1)
+    raw = raw.loc[:, ~raw.columns.duplicated()]
+    raw = raw[raw.notna().any(axis=1)]
+    raw = raw.ffill(limit=int(p["ffill_limit"]))
+
+    bench = _read_sheet(xl, sheets["Benchmark"]).iloc[:, 0].rename("Benchmark")
+    bench_name = _read_sheet(xl, sheets["Benchmark"]).columns[0]
+    return raw, meta, bench, bench_name, p
+
+
+# ----------------------------------------------------------------------------------------------
+# 2. Prices / returns
+# ----------------------------------------------------------------------------------------------
+def build_returns(raw, meta):
+    rets, px = {}, {}
+    for c in raw.columns:
+        s = raw[c]
+        if meta.loc[c, "Type"] == "spread":
+            D = float(meta.loc[c, "SpreadDuration"])
+            # long credit (= sell protection): -dSpread x spread duration + carry
+            r = -s.diff() / 1e4 * D + s.shift(1) / 1e4 / 252
+            first = r.first_valid_index()
+            tr = (1 + r.fillna(0)).cumprod() * 100
+            tr[s.isna() | (tr.index < (first if first is not None else tr.index[0]))] = np.nan
+            px[c], rets[c] = tr, r
+        else:
+            # back-adjusted futures: return approximated as dP / |P_prev|
+            r = s.diff() / s.shift(1).abs()
+            px[c], rets[c] = s, r
+    R = pd.DataFrame(rets)[raw.columns]
+    R = R.clip(-0.5, 0.5)
+    return pd.DataFrame(px)[raw.columns], R
+
+
+# ----------------------------------------------------------------------------------------------
+# 3. Signal 5 (corrected)
+# ----------------------------------------------------------------------------------------------
+def signal5(P, p):
+    S = [int(x) for x in str(p["speed_short"]).split(",")]
+    L = [int(x) for x in str(p["speed_long"]).split(",")]
+    sig_dp = P.diff().ewm(span=int(p["price_vol_span"]), min_periods=20).std()
+    out, state = {}, {}
+    for s, l in zip(S, L):
+        es = P.ewm(alpha=1.0 / s, adjust=False).mean()
+        el = P.ewm(alpha=1.0 / l, adjust=False).mean()
+        x = es - el
+        y = x / sig_dp
+        ystd = y.rolling(int(p["signal_norm_window"]), min_periods=126).std()
+        z = (y / ystd).clip(-p["signal_cap"], p["signal_cap"])
+        key = f"{s}/{l}"
+        out[key] = z
+        state[key] = {"es": es, "el": el, "a_s": 1 - 1.0 / s, "a_l": 1 - 1.0 / l, "ystd": ystd}
+    combined = sum(out.values()) / len(out)
+    return combined, out, state, sig_dp
+
+
+# ----------------------------------------------------------------------------------------------
+# 4. Volatility, leverage, C_t
+# ----------------------------------------------------------------------------------------------
+def vol_and_leverage(R, meta, p):
+    fast = R.ewm(span=int(p["vol_fast_span"]), min_periods=20).std() * np.sqrt(252)
+    slow = fast.rolling(int(p["vol_slow_window"]), min_periods=126).mean()
+    w = p["vol_fast_weight"]
+    vol = (w * fast + (1 - w) * slow).fillna(fast)
+    vol = vol.where(vol > 1e-6)
+    ratio = p["inst_vol_target"] / vol
+    hard = meta.loc[R.columns, "HardCap"].astype(float)
+    C = ratio.expanding(min_periods=int(p["ct_min_history"])).quantile(p["ct_percentile"])
+    C = C.clip(upper=hard, axis=1)
+    C = C.fillna(pd.DataFrame(np.broadcast_to(hard.values, C.shape), index=C.index, columns=C.columns)).where(ratio.notna())
+    Lev = np.minimum(ratio, C)
+    binding = (ratio > C) & ratio.notna()
+    return vol, ratio, C, Lev, binding
+
+
+# ----------------------------------------------------------------------------------------------
+# 5-6. Portfolio construction, buffer, P&L
+# ----------------------------------------------------------------------------------------------
+def run_portfolio(R, combined, speed_sigs, Lev, meta, p):
+    cols = R.columns
+    ac = meta.loc[cols, "AssetClass"]
+    live = combined.notna() & Lev.notna()
+    n_live = live.T.groupby(ac).sum().T                           # dates x class
+    budget_cls = pd.Series({a: p[f"budget_{a}"] for a in ASSET_CLASSES})
+    unit = pd.DataFrame(index=R.index, columns=cols, dtype=float)
+    for c in cols:
+        a = ac[c]
+        unit[c] = budget_cls[a] / n_live[a].replace(0, np.nan)
+    unit = (unit * Lev).where(live)                               # weight at |signal| = 1 (before k)
+    w_raw = (unit * combined).fillna(0.0)
+
+    Rv = R.fillna(0.0).values
+    T, N = Rv.shape
+    lam = 0.5 ** (1.0 / p["cov_halflife"])
+    cov = np.zeros((N, N))
+    k = np.full(T, np.nan); sig_p = np.full(T, np.nan)
+    A = np.zeros((T, N)); Tgt = np.zeros((T, N))
+    rc = np.zeros((T, N))
+    W = w_raw.values; U = unit.fillna(0).values
+    buf = p["buffer"]
+    for t in range(T):
+        cov = lam * cov + (1 - lam) * np.outer(Rv[t], Rv[t])
+        if t < p["cov_halflife"]:
+            continue
+        C = cov * 252
+        vp = np.sqrt(max(W[t] @ C @ W[t], 0.0))
+        kt = min(p["max_port_scaler"], p["port_vol_target"] / vp) if vp > 1e-8 else 0.0
+        k[t] = kt
+        tgt = kt * W[t]
+        Tgt[t] = tgt
+        b = buf * kt * U[t]
+        prev = A[t - 1]
+        a = np.where(prev < tgt - b, tgt - b, np.where(prev > tgt + b, tgt + b, prev))
+        a[U[t] == 0] = 0.0
+        A[t] = a
+        sp = np.sqrt(max(a @ C @ a, 0.0))
+        sig_p[t] = sp
+        if sp > 0:
+            rc[t] = a * (C @ a) / sp ** 2                         # fraction of portfolio variance
+
+    pos = pd.DataFrame(A, index=R.index, columns=cols)
+    tgt = pd.DataFrame(Tgt, index=R.index, columns=cols)
+    pnl = pos.shift(1) * R.fillna(0)
+    cost_bps = meta.loc[cols, "CostBps"].astype(float) / 1e4
+    trades = pos.diff().abs().fillna(pos.abs())
+    cost = trades * cost_bps
+    net = pnl - cost
+    sleeve = net.T.groupby(ac).sum().T.reindex(columns=ASSET_CLASSES, fill_value=0.0)
+    total = net.sum(axis=1)
+    kser = pd.Series(k, index=R.index, name="k")
+
+    # single-speed portfolios (no buffer, no costs) for calibration
+    speed_ret = {}
+    for key, z in speed_sigs.items():
+        wk = (unit * z).fillna(0).mul(kser.fillna(0), axis=0)
+        speed_ret[key] = (wk.shift(1) * R.fillna(0)).sum(axis=1)
+    speed_ret = pd.DataFrame(speed_ret)
+
+    return {"pos": pos, "tgt": tgt, "k": kser, "sig_p": pd.Series(sig_p, index=R.index),
+            "rc": pd.DataFrame(rc, index=R.index, columns=cols), "pnl": pnl, "cost": cost,
+            "net": net, "sleeve": sleeve, "total": total, "trades": trades,
+            "speed_ret": speed_ret, "unit": unit}
+
+
+# ----------------------------------------------------------------------------------------------
+# 7. Benchmark comparison
+# ----------------------------------------------------------------------------------------------
+def weekly_dates(index):
+    s = pd.Series(index, index=index)
+    return pd.DatetimeIndex(s.groupby(index.to_period("W-FRI")).last().values)
+
+
+def comparison(port, bench, p):
+    idx = port["total"].index
+    start = port["k"].first_valid_index()
+    nav = (1 + port["total"].loc[start:]).cumprod()
+    b = bench.reindex(idx.union(bench.index)).ffill().reindex(idx).loc[start:]
+    wd = weekly_dates(nav.index)
+    sw = nav.reindex(wd).pct_change()
+    bw = b.reindex(wd).pct_change()
+    df = pd.DataFrame({"strat": sw, "bench": bw}).dropna()
+    win = int(p["vm_window_weeks"])
+    scale = (df["bench"].rolling(win, min_periods=26).std() / df["strat"].rolling(win, min_periods=26).std()).shift(1)
+    df["scale"] = scale
+    df = df.dropna()
+    df["strat_vm"] = df["strat"] * df["scale"]
+    n_is = int(len(df) * p["is_fraction"])
+    split_date = df.index[n_is - 1] if n_is > 0 else df.index[0]
+
+    # daily correlation (info)
+    rd = port["total"].loc[start:]
+    bd = b.pct_change()
+    dd = pd.concat([rd, bd], axis=1).dropna()
+    daily_corr = dd.corr().iloc[0, 1] if len(dd) > 30 else np.nan
+
+    # calibration: NNLS of benchmark weekly returns on speeds and on sleeves
+    def weekly(rets):
+        navx = (1 + rets.loc[start:].fillna(0)).cumprod()
+        return navx.reindex(wd).pct_change().reindex(df.index)
+
+    calib = {}
+    for name, X in {"Speeds": weekly(port["speed_ret"]), "Sleeves": weekly(port["sleeve"])}.items():
+        X = X.loc[:, X.abs().sum() > 0]
+        y = df["bench"]
+        is_m = df.index <= split_date
+        coef, _ = nnls(X[is_m].values, y[is_m].values)
+        fit = X.values @ coef
+
+        def r2(mask):
+            yy, ff = y[mask].values, fit[mask]
+            return 1 - ((yy - ff) ** 2).sum() / ((yy - yy.mean()) ** 2).sum() if mask.sum() > 5 else np.nan
+        share = coef / coef.sum() if coef.sum() > 0 else coef
+        corr = [np.corrcoef(X[c].values, y.values)[0, 1] for c in X.columns]
+        calib[name] = pd.DataFrame({"Factor": X.columns, "NNLS beta": coef, "Share": share, "Corr vs benchmark": corr})
+        calib[name + "_r2"] = (r2(is_m), r2(~is_m))
+    return df, split_date, daily_corr, calib
+
+
+# ----------------------------------------------------------------------------------------------
+# Snapshot, flip levels, scenarios
+# ----------------------------------------------------------------------------------------------
+def snapshot(raw, P, R, combined, speed_sigs, state, sig_dp, vol, C, Lev, binding, port, meta, p):
+    t = port["k"].last_valid_index()
+    cols = R.columns
+    rows = []
+    pos = port["pos"]
+    for c in cols:
+        a = pos.loc[:t, c]
+        hist = a[a.index >= port["k"].first_valid_index()]
+        pct = (hist <= hist.iloc[-1]).mean() if len(hist) > 0 else np.nan
+        row = {"Instrument": c, "AssetClass": meta.loc[c, "AssetClass"], "Type": meta.loc[c, "Type"],
+               "Level": raw.loc[t, c], "Ann. vol": vol.loc[t, c], "Leverage L": Lev.loc[t, c],
+               "Cap C_t": C.loc[t, c], "Cap binding": bool(binding.loc[t, c]),
+               "Signal (combined)": combined.loc[t, c]}
+        for key in speed_sigs:
+            row[f"Signal {key}"] = speed_sigs[key].loc[t, c]
+        row["Weight (% NAV)"] = pos.loc[t, c]
+        row["Weight percentile"] = pct
+        row["Risk contribution"] = port["rc"].loc[t, c]
+        Pt = P.loc[t, c]
+        for key, st in state.items():
+            es, el, a_s, a_l = st["es"].loc[t, c], st["el"].loc[t, c], st["a_s"], st["a_l"]
+            flip = (a_l * el - a_s * es) / (a_l - a_s)
+            if meta.loc[c, "Type"] == "spread" and pd.notna(flip) and pd.notna(Pt):
+                D = float(meta.loc[c, "SpreadDuration"])
+                flip_lvl = raw.loc[t, c] - (flip / Pt - 1) / D * 1e4
+            else:
+                flip_lvl = flip
+            dvol = vol.loc[t, c] / np.sqrt(252)
+            dist = ((flip / Pt - 1) / dvol) if (pd.notna(flip) and dvol and Pt) else np.nan
+            if pd.isna(dist) or abs(dist) > p["flip_max_vols"] or flip <= 0:
+                flip_lvl, dist = np.nan, np.nan          # not reachable in one day -> shown blank
+            row[f"Flip {key}"] = flip_lvl
+            row[f"Flip {key} dist (daily vols)"] = dist
+        rows.append(row)
+    snap = pd.DataFrame(rows)
+
+    # scenarios: weight change if price moves m daily vols today (1d) or over 5 days (1w)
+    scen_rows = []
+    kt = port["k"].loc[t]
+    for c in cols:
+        Pt = P.loc[t, c]
+        unit = port["unit"].loc[t, c]
+        if pd.isna(Pt) or pd.isna(unit) or pd.isna(vol.loc[t, c]):
+            continue
+        dvol = vol.loc[t, c] / np.sqrt(252)
+        row = {"Instrument": c, "AssetClass": meta.loc[c, "AssetClass"], "Current weight": pos.loc[t, c]}
+        for horizon, ndays in [("1d", 1), ("1w", 5)]:
+            for m in [-2, -1, 1, 2]:
+                target = Pt * (1 + m * dvol * np.sqrt(ndays))
+                path = np.linspace(Pt, target, ndays + 1)[1:]
+                zs = []
+                for key, st in state.items():
+                    es, el = st["es"].loc[t, c], st["el"].loc[t, c]
+                    for px in path:
+                        es = st["a_s"] * es + (1 - st["a_s"]) * px
+                        el = st["a_l"] * el + (1 - st["a_l"]) * px
+                    z = ((es - el) / sig_dp.loc[t, c]) / st["ystd"].loc[t, c]
+                    zs.append(np.clip(z, -p["signal_cap"], p["signal_cap"]))
+                new_w = kt * unit * np.mean(zs)
+                row[f"{horizon} {m:+d}sd"] = new_w - pos.loc[t, c]
+        scen_rows.append(row)
+    return t, snap, pd.DataFrame(scen_rows)
+
+
+# ----------------------------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------------------------
+def run(input_path, output_path):
+    print("Loading", input_path)
+    raw, meta, bench, bench_name, p = load_inputs(input_path)
+    print(f"  {raw.shape[1]} instruments, {raw.index[0].date()} -> {raw.index[-1].date()}")
+    P, R = build_returns(raw, meta)
+    combined, speed_sigs, state, sig_dp = signal5(P, p)
+    vol, ratio, C, Lev, binding = vol_and_leverage(R, meta, p)
+    port = run_portfolio(R, combined, speed_sigs, Lev, meta, p)
+    cmp_df, split_date, daily_corr, calib = comparison(port, bench, p)
+    t, snap, scen = snapshot(raw, P, R, combined, speed_sigs, state, sig_dp, vol, C, Lev, binding, port, meta, p)
+
+    res = dict(raw=raw, meta=meta, bench=bench, bench_name=bench_name, p=p, P=P, R=R, combined=combined,
+               speed_sigs=speed_sigs, vol=vol, C=C, Lev=Lev, binding=binding, port=port, cmp=cmp_df,
+               split_date=split_date, daily_corr=daily_corr, calib=calib, asof=t, snap=snap, scen=scen)
+    from cta_excel import write_excel
+    write_excel(res, output_path)
+    tot = port["total"].loc[port["k"].first_valid_index():]
+    print(f"  realised vol {tot.std()*np.sqrt(252):.1%}, weekly corr vs {bench_name}: "
+          f"{cmp_df['strat_vm'].corr(cmp_df['bench']):.2f}, daily corr {daily_corr:.2f}")
+    print("Written", output_path)
+    return res
+
+
+if __name__ == "__main__":
+    run(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "cta_output.xlsx")
