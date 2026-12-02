@@ -1,0 +1,861 @@
+"""Excel report for cta_model.py (xlsxwriter)."""
+import numpy as np
+import pandas as pd
+import xlsxwriter
+from xlsxwriter.utility import xl_rowcol_to_cell as rc, xl_col_to_name as cn
+
+ASSET_CLASSES = ["Equity", "FI", "FX", "Commo", "CDX"]
+
+
+def _clean(v):
+    if v is None:
+        return None
+    if isinstance(v, (float, np.floating)) and (np.isnan(v) or np.isinf(v)):
+        return None
+    if isinstance(v, (np.bool_, bool)):
+        return bool(v)
+    if isinstance(v, np.integer):
+        return int(v)
+    if isinstance(v, np.floating):
+        return float(v)
+    return v
+
+
+def write_excel(res, path):
+    wb = xlsxwriter.Workbook(path, {"nan_inf_to_errors": True})
+    base = {"font_name": "Arial", "font_size": 10}
+    F = {
+        "base": wb.add_format(base),
+        "title": wb.add_format({**base, "bold": True, "font_size": 14, "font_color": "#1F3864"}),
+        "sub": wb.add_format({**base, "bold": True, "font_size": 11, "font_color": "#1F3864"}),
+        "hdr": wb.add_format({**base, "bold": True, "bg_color": "#1F3864", "font_color": "white", "text_wrap": True, "valign": "top", "border": 1}),
+        "hdr2": wb.add_format({**base, "bold": True, "bg_color": "#D9E1F2", "border": 1}),
+        "date": wb.add_format({**base, "num_format": "yyyy-mm-dd"}),
+        "pct": wb.add_format({**base, "num_format": "0.0%;-0.0%;-"}),
+        "pct2": wb.add_format({**base, "num_format": "0.00%;-0.00%;-"}),
+        "num": wb.add_format({**base, "num_format": "0.00;-0.00;-"}),
+        "num4": wb.add_format({**base, "num_format": "0.0000"}),
+        "lvl": wb.add_format({**base, "num_format": "#,##0.00"}),
+        "x": wb.add_format({**base, "num_format": "0.00\"x\""}),
+        "int": wb.add_format({**base, "num_format": "0"}),
+        "usd": wb.add_format({**base, "num_format": "#,##0.0;(#,##0.0);-"}),
+        "input": wb.add_format({**base, "font_color": "#0000FF", "bg_color": "#FFFF00", "num_format": "#,##0"}),
+        "inval": wb.add_format({**base, "font_color": "#0000FF"}),
+        "note": wb.add_format({**base, "italic": True, "font_color": "#595959", "text_wrap": True, "valign": "top"}),
+        "bold": wb.add_format({**base, "bold": True}),
+        "link": wb.add_format({**base, "font_color": "#008000", "num_format": "0.0%;-0.0%;-"}),
+        "linknum": wb.add_format({**base, "font_color": "#008000", "num_format": "0.00"}),
+        "linkx": wb.add_format({**base, "font_color": "#008000", "num_format": "0.00\"x\""}),
+        "linkdate": wb.add_format({**base, "font_color": "#008000", "num_format": "yyyy-mm-dd"}),
+    }
+
+    p, meta, port = res["p"], res["meta"], res["port"]
+    cols = list(res["R"].columns)
+    ac_of = meta.loc[cols, "AssetClass"]
+    start = port["k"].first_valid_index()
+    idx = port["pos"].loc[start:].index
+    s_ = pd.Series(idx, index=idx)
+    wd = pd.DatetimeIndex(s_.groupby(idx.to_period("W-FRI")).last().values)
+    bench_name = res["bench_name"]
+    ncols = len(cols)
+
+    order = ["Summary", "Backtest", "Index comparison", "Snapshot", "Weight changes", "Scenarios", "Calibration",
+             "Weights", "Leverage", "Risk contribution", "Signals", "Performance", "Parameters"]
+    ws = {name: wb.add_worksheet(name) for name in order}
+    for w in ws.values():
+        w.set_column(0, 0, 12, F["base"])
+        w.hide_gridlines(2)
+
+    def put_dates(w, r0, c, dates):
+        for i, d in enumerate(dates):
+            w.write_datetime(r0 + i, c, d.to_pydatetime(), F["date"])
+
+    def put_matrix(w, r0, c0, arr, fmt):
+        for i in range(arr.shape[0]):
+            w.write_row(r0 + i, c0, [_clean(v) for v in arr[i]], fmt)
+
+    def line_chart(title, series, y_fmt="0%", y_title=None, kind="line", subtype=None, size=(720, 320)):
+        ch = wb.add_chart({"type": kind, **({"subtype": subtype} if subtype else {})})
+        for s in series:
+            ch.add_series({"line": {"width": 1.25}, **s})
+        ch.set_title({"name": title, "name_font": {"name": "Arial", "size": 11, "bold": True}})
+        ch.set_x_axis({"date_axis": True, "num_format": "yyyy", "num_font": {"name": "Arial", "size": 8},
+                       "major_unit": 2, "major_unit_type": "years", "label_position": "low"})
+        ch.set_y_axis({"num_format": y_fmt, "num_font": {"name": "Arial", "size": 8},
+                       "major_gridlines": {"visible": True, "line": {"color": "#E0E0E0"}},
+                       **({"name": y_title} if y_title else {})})
+        ch.set_legend({"position": "bottom", "font": {"name": "Arial", "size": 8}})
+        ch.set_size({"width": size[0], "height": size[1]})
+        ch.set_chartarea({"border": {"none": True}})
+        return ch
+
+    # ------------------------------------------------------------------ Weights (weekly)
+    w = ws["Weights"]
+    W = port["pos"].reindex(wd)
+    r0 = 2
+    nW = len(wd)
+    rl = r0 + nW - 1
+    w.write(0, 0, "Asset class", F["hdr2"])
+    w.write(1, 0, "Date", F["hdr"])
+    for j, c in enumerate(cols):
+        w.write(0, 1 + j, ac_of[c], F["hdr2"])
+        w.write(1, 1 + j, c, F["hdr"])
+    put_dates(w, r0, 0, wd)
+    put_matrix(w, r0, 1, W.values, F["pct2"])
+    cls_cols = {}
+    cbase = 1 + ncols + 1
+    for k_, a in enumerate(ASSET_CLASSES):
+        jj = [1 + j for j, c in enumerate(cols) if ac_of[c] == a]
+        if not jj:
+            continue
+        cn_, cg_ = cbase + 2 * k_, cbase + 2 * k_ + 1
+        cls_cols[a] = (cn_, cg_)
+        w.write(0, cn_, a, F["hdr2"]); w.write(0, cg_, a, F["hdr2"])
+        w.write(1, cn_, f"{a} net", F["hdr"]); w.write(1, cg_, f"{a} gross", F["hdr"])
+        a0, a1 = cn(jj[0]), cn(jj[-1])
+        for i in range(nW):
+            r = i + r0 + 1
+            w.write_formula(i + r0, cn_, f"=SUM({a0}{r}:{a1}{r})", F["pct"])
+            w.write_formula(i + r0, cg_, f"=SUMPRODUCT(ABS({a0}{r}:{a1}{r}))", F["pct"])
+    ctot = cbase + 2 * len(ASSET_CLASSES)
+    w.write(1, ctot, "Total net", F["hdr"]); w.write(1, ctot + 1, "Total gross", F["hdr"])
+    first_i, last_i = cn(1), cn(ncols)
+    for i in range(nW):
+        r = i + r0 + 1
+        w.write_formula(i + r0, ctot, f"=SUM({first_i}{r}:{last_i}{r})", F["pct"])
+        w.write_formula(i + r0, ctot + 1, f"=SUMPRODUCT(ABS({first_i}{r}:{last_i}{r}))", F["pct"])
+    w.freeze_panes(2, 1)
+    w.set_column(1, ctot + 1, 11)
+    w.set_row(1, 42)
+    gross_col_W = ctot + 1
+
+    # ------------------------------------------------------------------ Leverage (weekly)
+    w = ws["Leverage"]
+    kk = port["k"].reindex(wd); sp = port["sig_p"].reindex(wd)
+    w.write(1, 0, "Date", F["hdr"])
+    w.write(1, 1, "Portfolio scaler k", F["hdr"])
+    w.write(1, 2, "Ex-ante port. vol", F["hdr"])
+    w.write(1, 3, "Gross leverage", F["hdr"])
+    w.write(1, 4, "# caps binding", F["hdr"])
+    put_dates(w, r0, 0, wd)
+    for i in range(nW):
+        w.write(i + r0, 1, _clean(kk.iloc[i]), F["x"])
+        w.write(i + r0, 2, _clean(sp.iloc[i]), F["pct"])
+        w.write_formula(i + r0, 3, f"=Weights!{cn(gross_col_W)}{i + r0 + 1}", F["linkx"])
+    blocks = [("Leverage L = min(C_t, target/vol)", res["Lev"], F["x"]),
+              ("Cap C_t = min(hard cap, expanding pct)", res["C"], F["x"]),
+              ("Cap binding (1 = yes)", res["binding"].astype(float).where(res["Lev"].notna()), F["int"])]
+    c0 = 6
+    bind_start = None
+    for title, df, fmt in blocks:
+        w.write(0, c0, title, F["sub"])
+        for j, c in enumerate(cols):
+            w.write(1, c0 + j, c, F["hdr"])
+        put_matrix(w, r0, c0, df.reindex(wd).values, fmt)
+        if title.startswith("Cap binding"):
+            bind_start = c0
+        c0 += ncols + 1
+    for i in range(nW):
+        r = i + r0 + 1
+        w.write_formula(i + r0, 4, f"=SUM({cn(bind_start)}{r}:{cn(bind_start + ncols - 1)}{r})", F["int"])
+    w.freeze_panes(2, 1)
+    w.set_column(1, c0, 10)
+    w.set_row(1, 42)
+
+    # ------------------------------------------------------------------ Risk contribution (weekly)
+    w = ws["Risk contribution"]
+    RCw = port["rc"].reindex(wd)
+    w.write(1, 0, "Date", F["hdr"])
+    put_dates(w, r0, 0, wd)
+    ci0 = 2 + len(ASSET_CLASSES)
+    w.write(0, 1, "Share of portfolio variance by asset class", F["sub"])
+    w.write(0, ci0, "Share of portfolio variance by instrument", F["sub"])
+    for j, c in enumerate(cols):
+        w.write(1, ci0 + j, c, F["hdr"])
+    put_matrix(w, r0, ci0, RCw.values, F["pct"])
+    rc_cls_col = {}
+    for k_, a in enumerate(ASSET_CLASSES):
+        jj = [ci0 + j for j, c in enumerate(cols) if ac_of[c] == a]
+        w.write(1, 1 + k_, a, F["hdr"])
+        rc_cls_col[a] = 1 + k_
+        if not jj:
+            continue
+        for i in range(nW):
+            r = i + r0 + 1
+            w.write_formula(i + r0, 1 + k_, f"=SUM({cn(jj[0])}{r}:{cn(jj[-1])}{r})", F["pct"])
+    w.freeze_panes(2, 1)
+    w.set_column(1, ci0 + ncols, 10)
+    w.set_row(1, 42)
+
+    # ------------------------------------------------------------------ Signals (weekly)
+    w = ws["Signals"]
+    w.write(0, 1, "Combined Signal 5 (average of 8/24, 16/48, 32/96), capped at +/-1", F["sub"])
+    w.write(1, 0, "Date", F["hdr"])
+    for j, c in enumerate(cols):
+        w.write(1, 1 + j, c, F["hdr"])
+    put_dates(w, r0, 0, wd)
+    put_matrix(w, r0, 1, res["combined"].reindex(wd).values, F["num"])
+    w.conditional_format(r0, 1, rl, ncols, {"type": "3_color_scale", "min_type": "num", "min_value": -1,
+                                             "mid_type": "num", "mid_value": 0, "max_type": "num", "max_value": 1,
+                                             "min_color": "#F8696B", "mid_color": "#FFFFFF", "max_color": "#63BE7B"})
+    w.freeze_panes(2, 1)
+    w.set_column(1, ncols, 10)
+    w.set_row(1, 42)
+
+    # ------------------------------------------------------------------ Performance (daily)
+    w = ws["Performance"]
+    tot = port["total"].loc[start:]
+    sl = port["sleeve"].loc[start:]
+    costs = port["cost"].sum(axis=1).loc[start:]
+    bl = res["bench"].reindex(tot.index.union(res["bench"].index)).ffill().reindex(tot.index)
+    hdr = ["Date", "Total net return"] + [f"{a} (net)" for a in ASSET_CLASSES] + ["Costs", "NAV", "Running max", "Drawdown",
+                                                                                  f"{bench_name} level", f"{bench_name} return",
+                                                                                  "Rolling 1y Sharpe (strategy)", "Rolling 1y Sharpe (benchmark)",
+                                                                                  f"{bench_name} running max", f"{bench_name} drawdown"]
+    for j, h in enumerate(hdr):
+        w.write(0, j, h, F["hdr"])
+    n = len(tot)
+    put_dates(w, 1, 0, tot.index)
+    for i in range(n):
+        r = i + 2
+        w.write(i + 1, 1, _clean(tot.iloc[i]), F["pct2"])
+        w.write_row(i + 1, 2, [_clean(v) for v in sl.iloc[i].values], F["pct2"])
+        w.write(i + 1, 7, _clean(costs.iloc[i]), F["pct2"])
+        if i == 0:
+            w.write_formula(i + 1, 8, f"=100*(1+B{r})", F["lvl"])
+            w.write_formula(i + 1, 9, f"=I{r}", F["lvl"])
+        else:
+            w.write_formula(i + 1, 8, f"=I{r-1}*(1+B{r})", F["lvl"])
+            w.write_formula(i + 1, 9, f"=MAX(J{r-1},I{r})", F["lvl"])
+        w.write_formula(i + 1, 10, f"=I{r}/J{r}-1", F["pct"])
+        w.write(i + 1, 11, _clean(bl.iloc[i]), F["lvl"])
+        if i >= 1:
+            w.write_formula(i + 1, 12, f"=IF(AND(ISNUMBER(L{r}),ISNUMBER(L{r-1})),L{r}/L{r-1}-1,\"\")", F["pct2"])
+        if i >= 252:
+            w.write_formula(i + 1, 13, f"=AVERAGE(B{r-251}:B{r})/STDEV(B{r-251}:B{r})*SQRT(252)", F["num"])
+            w.write_formula(i + 1, 14, f"=IFERROR(AVERAGE(M{r-251}:M{r})/STDEV(M{r-251}:M{r})*SQRT(252),\"\")", F["num"])
+        if i == 0:
+            w.write_formula(i + 1, 15, f"=L{r}", F["lvl"])
+        else:
+            w.write_formula(i + 1, 15, f"=IF(ISNUMBER(L{r}),MAX(P{r-1},L{r}),P{r-1})", F["lvl"])
+        w.write_formula(i + 1, 16, f"=IF(ISNUMBER(L{r}),L{r}/P{r}-1,\"\")", F["pct"])
+    w.freeze_panes(1, 1)
+    w.set_column(1, 16, 12)
+    perf_last = n + 1  # last Excel row of daily data
+    w.set_row(0, 30)
+
+    # ------------------------------------------------------------------ Index comparison (weekly)
+    w = ws["Index comparison"]
+    cm = res["cmp"]
+    split = res["split_date"]
+    m = len(cm)
+    w.write(0, 0, f"Strategy vs {bench_name} (weekly returns, rolling ex-ante vol matching)", F["title"])
+    hdr = ["Date", "Strategy return (raw)", "Vol-match scale (lagged)", "Strategy return (vol-matched)",
+           f"{bench_name} return", "Active return", "Strategy cum.", f"{bench_name} cum.",
+           "Strategy drawdown", f"{bench_name} drawdown", "Rolling 52w correlation", "Rolling 52w beta", "Sample"]
+    R0 = 3  # header row index 2, data from row index 3 (Excel row 4)
+    for j, h in enumerate(hdr):
+        w.write(R0 - 1, j, h, F["hdr"])
+    put_dates(w, R0, 0, cm.index)
+    xr = lambda i: i + R0 + 1
+    for i in range(m):
+        r = xr(i)
+        w.write(i + R0, 1, _clean(cm["strat"].iloc[i]), F["pct2"])
+        w.write(i + R0, 2, _clean(cm["scale"].iloc[i]), F["num"])
+        w.write_formula(i + R0, 3, f"=B{r}*C{r}", F["pct2"])
+        w.write(i + R0, 4, _clean(cm["bench"].iloc[i]), F["pct2"])
+        w.write_formula(i + R0, 5, f"=D{r}-E{r}", F["pct2"])
+        if i == 0:
+            w.write_formula(i + R0, 6, f"=100*(1+D{r})", F["lvl"])
+            w.write_formula(i + R0, 7, f"=100*(1+E{r})", F["lvl"])
+        else:
+            w.write_formula(i + R0, 6, f"=G{r-1}*(1+D{r})", F["lvl"])
+            w.write_formula(i + R0, 7, f"=H{r-1}*(1+E{r})", F["lvl"])
+        w.write_formula(i + R0, 8, f"=G{r}/MAX(G${xr(0)}:G{r})-1", F["pct"])
+        w.write_formula(i + R0, 9, f"=H{r}/MAX(H${xr(0)}:H{r})-1", F["pct"])
+        if i >= 51:
+            w.write_formula(i + R0, 10, f"=CORREL(D{r-51}:D{r},E{r-51}:E{r})", F["num"])
+            w.write_formula(i + R0, 11, f"=SLOPE(E{r-51}:E{r},D{r-51}:D{r})", F["num"])
+        w.write(i + R0, 12, "IS" if cm.index[i] <= split else "OOS", F["base"])
+    n_is = int((cm.index <= split).sum())
+    rngs = {"Full": (xr(0), xr(m - 1)), "In-sample": (xr(0), xr(n_is - 1)), "Out-of-sample": (xr(n_is), xr(m - 1))}
+    SC = 14  # stats block column O
+    w.write(R0 - 1, SC, "Statistic", F["hdr"])
+    for j, nm in enumerate(rngs):
+        w.write(R0 - 1, SC + 1 + j, nm, F["hdr"])
+    stats = [
+        ("Start date", lambda a, b: f"=A{a}", F["date"]),
+        ("End date", lambda a, b: f"=A{b}", F["date"]),
+        ("Weeks", lambda a, b: f"=COUNT(D{a}:D{b})", F["int"]),
+        ("Strategy ann. return", lambda a, b: f"=AVERAGE(D{a}:D{b})*52", F["pct"]),
+        (f"{bench_name} ann. return", lambda a, b: f"=AVERAGE(E{a}:E{b})*52", F["pct"]),
+        ("Strategy ann. vol", lambda a, b: f"=STDEV(D{a}:D{b})*SQRT(52)", F["pct"]),
+        (f"{bench_name} ann. vol", lambda a, b: f"=STDEV(E{a}:E{b})*SQRT(52)", F["pct"]),
+        ("Strategy Sharpe (no rf)", lambda a, b: f"=AVERAGE(D{a}:D{b})/STDEV(D{a}:D{b})*SQRT(52)", F["num"]),
+        (f"{bench_name} Sharpe (no rf)", lambda a, b: f"=AVERAGE(E{a}:E{b})/STDEV(E{a}:E{b})*SQRT(52)", F["num"]),
+        ("Correlation (weekly)", lambda a, b: f"=CORREL(D{a}:D{b},E{a}:E{b})", F["num"]),
+        ("R-squared", lambda a, b: f"=RSQ(E{a}:E{b},D{a}:D{b})", F["num"]),
+        (f"Beta ({bench_name} on strategy)", lambda a, b: f"=SLOPE(E{a}:E{b},D{a}:D{b})", F["num"]),
+        ("Tracking error (ann.)", lambda a, b: f"=STDEV(F{a}:F{b})*SQRT(52)", F["pct"]),
+        ("Strategy max drawdown", lambda a, b: f"=MIN(I{a}:I{b})", F["pct"]),
+        (f"{bench_name} max drawdown", lambda a, b: f"=MIN(J{a}:J{b})", F["pct"]),
+    ]
+    stat_cell = {}
+    for i, (label, fn, fmt) in enumerate(stats):
+        w.write(R0 + i, SC, label, F["base"])
+        for j, (nm, (a, b)) in enumerate(rngs.items()):
+            w.write_formula(R0 + i, SC + 1 + j, fn(a, b), fmt)
+            stat_cell[(label, nm)] = rc(R0 + i, SC + 1 + j, row_abs=True, col_abs=True)
+    rr = R0 + len(stats) + 1
+    w.write(rr, SC, "Correlation (daily, full, Python)", F["base"])
+    w.write(rr, SC + 1, _clean(res["daily_corr"]), F["num"])
+    w.write(rr + 2, SC, ("Notes: strategy returns are scaled each week by the ratio of trailing 52-week benchmark vol to "
+                         "trailing strategy vol, lagged one week (no look-ahead). In-sample = first "
+                         f"{p['is_fraction']:.0%} of weeks (to {split.date()}). Drawdowns in the IS/OOS columns are "
+                         "measured from the full-period running peak."), F["note"])
+    w.set_row(rr + 2, 75)
+    w.set_column(1, 12, 12)
+    w.set_column(SC, SC, 30)
+    w.set_column(SC + 1, SC + 3, 13)
+    w.set_row(R0 - 1, 42)
+    w.freeze_panes(R0, 1)
+    dref = f"='Index comparison'!$A${xr(0)}:$A${xr(m-1)}"
+    ch = line_chart("Cumulative performance (weekly, vol-matched)", [
+        {"name": "Strategy", "categories": dref, "values": f"='Index comparison'!$G${xr(0)}:$G${xr(m-1)}", "line": {"color": "#1F3864", "width": 1.5}},
+        {"name": bench_name, "categories": dref, "values": f"='Index comparison'!$H${xr(0)}:$H${xr(m-1)}", "line": {"color": "#C00000", "width": 1.5}},
+    ], y_fmt="0")
+    w.insert_chart(rr + 5, SC, ch)
+    ch2 = line_chart("Rolling 52-week correlation and beta", [
+        {"name": "Correlation", "categories": dref, "values": f"='Index comparison'!$K${xr(0)}:$K${xr(m-1)}", "line": {"color": "#1F3864"}},
+        {"name": "Beta", "categories": dref, "values": f"='Index comparison'!$L${xr(0)}:$L${xr(m-1)}", "line": {"color": "#ED7D31"}},
+    ], y_fmt="0.0")
+    w.insert_chart(rr + 22, SC, ch2)
+
+    # ------------------------------------------------------------------ Snapshot
+    w = ws["Snapshot"]
+    snap = res["snap"]
+    w.write(0, 0, f"Positioning snapshot as of {res['asof'].date()}", F["title"])
+    w.write(1, 0, "Weights in % of NAV. Weight percentile = rank of today's weight in its own history. "
+                  "Flip = price (spread in bp for CDX) at which that speed's crossover turns sign if reached today; "
+                  "blank if beyond the reach limit. Distance in daily vols (+ = price up).", F["note"])
+    w.set_row(1, 30)
+    S0 = 3
+    fmts = {"Level": F["lvl"], "Ann. vol": F["pct"], "Leverage L": F["x"], "Cap C_t": F["x"],
+            "Weight (% NAV)": F["pct2"], "Weight percentile": F["pct"], "Risk contribution": F["pct"]}
+    for j, h in enumerate(snap.columns):
+        w.write(S0, j, h, F["hdr"])
+    for i in range(len(snap)):
+        for j, h in enumerate(snap.columns):
+            v = _clean(snap.iloc[i, j])
+            if isinstance(v, bool):
+                v = "Yes" if v else "No"
+            fmt = fmts.get(h, F["lvl"] if h.startswith("Flip") and "dist" not in h else F["num"] if isinstance(v, float) else F["base"])
+            w.write(S0 + 1 + i, j, v, fmt)
+    w.set_row(S0, 42)
+    w.set_column(0, 0, 28)
+    w.set_column(1, len(snap.columns), 11)
+    sc = list(snap.columns)
+    cA, cW, cR, cS = cn(sc.index("AssetClass")), cn(sc.index("Weight (% NAV)")), cn(sc.index("Risk contribution")), cn(sc.index("Signal (combined)"))
+    a_, b_ = S0 + 2, S0 + 1 + len(snap)
+    T0 = S0 + len(snap) + 3
+    w.write(T0, 0, "By asset class", F["sub"])
+    for j, h in enumerate(["Asset class", "Net weight", "Gross weight", "Risk share", "Avg signal", "# instruments"]):
+        w.write(T0 + 1, j, h, F["hdr"])
+    snap_cls_rows = {}
+    for i, a in enumerate(ASSET_CLASSES):
+        r = T0 + 2 + i
+        w.write(r, 0, a, F["base"])
+        rng = lambda col: f"${col}${a_}:${col}${b_}"
+        w.write_formula(r, 1, f"=SUMIF({rng(cA)},A{r+1},{rng(cW)})", F["pct"])
+        w.write_formula(r, 2, f"=SUMPRODUCT(({rng(cA)}=A{r+1})*ABS({rng(cW)}))", F["pct"])
+        w.write_formula(r, 3, f"=SUMIF({rng(cA)},A{r+1},{rng(cR)})", F["pct"])
+        w.write_formula(r, 4, f"=IFERROR(AVERAGEIF({rng(cA)},A{r+1},{rng(cS)}),0)", F["num"])
+        w.write_formula(r, 5, f"=COUNTIF({rng(cA)},A{r+1})", F["int"])
+        snap_cls_rows[a] = r + 1
+    rt = T0 + 2 + len(ASSET_CLASSES)
+    w.write(rt, 0, "Total", F["bold"])
+    for j, f in [(1, F["pct"]), (2, F["pct"]), (3, F["pct"]), (5, F["int"])]:
+        w.write_formula(rt, j, f"=SUM({cn(j)}{T0+3}:{cn(j)}{rt})", f)
+    w.freeze_panes(S0 + 1, 1)
+
+    # ------------------------------------------------------------------ Weight changes
+    w = ws["Weight changes"]
+    pw = port["pos"]
+    t = res["asof"]
+    wd_all = wd[wd <= t]
+    def ago(nw):
+        return pw.loc[wd_all[-1 - nw]] if len(wd_all) > nw else pw.iloc[0] * np.nan
+    now, w1, w4, w13 = pw.loc[t], ago(1), ago(4), ago(13)
+    tbl = pd.DataFrame({"Instrument": cols, "AssetClass": ac_of.values, "now": now.values, "w1": w1.values, "w4": w4.values, "w13": w13.values})
+    tbl["abs1"] = (tbl["now"] - tbl["w1"]).abs()
+    tbl = tbl.sort_values("abs1", ascending=False).reset_index(drop=True)
+    w.write(0, 0, f"Weight changes as of {t.date()} (sorted by size of 1-week change)", F["title"])
+    hdr = ["Instrument", "Asset class", "Weight now", "1w ago", "4w ago", "13w ago", "Chg 1w", "Chg 4w", "Chg 13w"]
+    for j, h in enumerate(hdr):
+        w.write(2, j, h, F["hdr"])
+    for i in range(len(tbl)):
+        r = 3 + i; er = r + 1
+        w.write(r, 0, tbl.at[i, "Instrument"], F["base"])
+        w.write(r, 1, tbl.at[i, "AssetClass"], F["base"])
+        for j, k_ in enumerate(["now", "w1", "w4", "w13"]):
+            w.write(r, 2 + j, _clean(tbl.at[i, k_]), F["pct2"])
+        w.write_formula(r, 6, f"=C{er}-D{er}", F["pct2"])
+        w.write_formula(r, 7, f"=C{er}-E{er}", F["pct2"])
+        w.write_formula(r, 8, f"=C{er}-F{er}", F["pct2"])
+    last = 3 + len(tbl)
+    w.conditional_format(3, 6, last - 1, 8, {"type": "data_bar", "bar_color": "#5B9BD5", "bar_negative_color": "#C00000"})
+    T0 = last + 2
+    w.write(T0, 0, "By asset class (net)", F["sub"])
+    for j, h in enumerate(["Asset class", "", "Net now", "1w ago", "4w ago", "13w ago", "Chg 1w", "Chg 4w", "Chg 13w"]):
+        if h:
+            w.write(T0 + 1, j, h, F["hdr"])
+    for i, a in enumerate(ASSET_CLASSES):
+        r = T0 + 2 + i; er = r + 1
+        w.write(r, 0, a, F["base"])
+        for j in range(2, 9):
+            col = cn(j)
+            w.write_formula(r, j, f"=SUMIF($B$4:$B${last},$A{er},{col}$4:{col}${last})", F["pct2"])
+    # weekly turnover
+    T1 = T0 + 2 + len(ASSET_CLASSES) + 2
+    w.write(T1, 0, "Weekly turnover (sum of |trades|, % NAV) and gross leverage", F["sub"])
+    for j, h in enumerate(["Week ending", "Turnover", "Gross leverage"]):
+        w.write(T1 + 1, j, h, F["hdr"])
+    turn = port["trades"].loc[start:].sum(axis=1)
+    turn_w = turn.groupby(turn.index.to_period("W-FRI")).sum()
+    turn_w.index = wd[: len(turn_w)]
+    for i in range(nW):
+        r = T1 + 2 + i
+        w.write_datetime(r, 0, wd[i].to_pydatetime(), F["date"])
+        w.write(r, 1, _clean(turn_w.iloc[i]) if i < len(turn_w) else None, F["pct"])
+        w.write_formula(r, 2, f"=Weights!{cn(gross_col_W)}{r0 + i + 1}", F["linkx"])
+    w.set_column(0, 0, 28)
+    w.set_column(1, 8, 12)
+    wref = lambda c: f"=Weights!${cn(c)}${r0+1}:${cn(c)}${rl+1}"
+    dW = f"=Weights!$A${r0+1}:$A${rl+1}"
+    colors = {"Equity": "#1F3864", "FI": "#2E75B6", "FX": "#70AD47", "Commo": "#ED7D31", "CDX": "#7030A0"}
+    ch = line_chart("Net weight by asset class (% NAV)", [
+        {"name": a, "categories": dW, "values": wref(cls_cols[a][0]), "line": {"color": colors[a]}} for a in cls_cols], y_fmt="0%")
+    w.insert_chart(2, 10, ch)
+    ch = line_chart("Weekly turnover", [
+        {"name": "Turnover", "categories": f"='Weight changes'!$A${T1+3}:$A${T1+2+nW}",
+         "values": f"='Weight changes'!$B${T1+3}:$B${T1+2+nW}", "line": {"color": "#1F3864"}}], y_fmt="0%")
+    w.insert_chart(20, 10, ch)
+
+    # ------------------------------------------------------------------ Scenarios
+    w = ws["Scenarios"]
+    sc_df = res["scen"]
+    w.write(0, 0, f"Flow scenarios as of {res['asof'].date()}: change in weight if the instrument moves by N daily vols", F["title"])
+    w.write(1, 0, "Assumed AUM following this model (USD bn)", F["bold"])
+    w.write(1, 3, 100, F["input"])
+    w.write_comment(1, 3, "User input: placeholder, not a market estimate. Set your own figure for trend-follower AUM "
+                          "(e.g. from BarclayHedge / SG CTA data) to convert weight changes into USD flows.")
+    w.write(2, 0, "1w = move spread linearly over 5 days. Leverage and portfolio scaler held constant; buffer ignored. "
+                  "Yellow cell = input.", F["note"])
+    hdr = list(sc_df.columns)
+    for j, h in enumerate(hdr):
+        w.write(4, j, h, F["hdr"])
+    for i in range(len(sc_df)):
+        for j, h in enumerate(hdr):
+            v = _clean(sc_df.iloc[i, j])
+            w.write(5 + i, j, v, F["pct2"] if isinstance(v, float) else F["base"])
+    U0 = len(hdr) + 1
+    w.write(3, U0, "Implied flows (USD bn) = weight change x AUM", F["sub"])
+    for j, h in enumerate(hdr):
+        if j < 2:
+            w.write(4, U0 + j, h, F["hdr"])
+        elif j == 2:
+            w.write(4, U0 + j, "Current position (USD bn)", F["hdr"])
+        else:
+            w.write(4, U0 + j, f"{h} flow", F["hdr"])
+    for i in range(len(sc_df)):
+        r = 5 + i; er = r + 1
+        w.write_formula(r, U0, f"={cn(0)}{er}", F["base"])
+        w.write_formula(r, U0 + 1, f"={cn(1)}{er}", F["base"])
+        for j in range(2, len(hdr)):
+            w.write_formula(r, U0 + j, f"={cn(j)}{er}*$D$2", F["usd"])
+    last = 5 + len(sc_df)
+    T0 = last + 1
+    w.write(T0, U0, "Total by asset class", F["sub"])
+    for i, a in enumerate(ASSET_CLASSES):
+        r = T0 + 1 + i
+        w.write(r, U0 + 1, a, F["base"])
+        for j in range(2, len(hdr)):
+            col = cn(U0 + j)
+            w.write_formula(r, U0 + j, f"=SUMIF(${cn(U0+1)}$6:${cn(U0+1)}${last},{cn(U0+1)}{r+1},{col}$6:{col}${last})", F["usd"])
+    w.set_column(0, 0, 26); w.set_column(U0, U0, 26)
+    w.set_column(1, 2 * len(hdr) + 2, 11)
+    w.set_row(4, 30)
+
+    # ------------------------------------------------------------------ Calibration
+    w = ws["Calibration"]
+    cal = res["calib"]
+    w.write(0, 0, f"Calibration to {bench_name}: non-negative least squares on weekly returns (fitted in-sample)", F["title"])
+    w.write(1, 0, f"In-sample to {split.date()}. 'Share' = implied mix the benchmark looks like. "
+                  "Use it to re-weight speeds / asset-class budgets in Parameters, then re-run.", F["note"])
+    r = 3
+    for name, label in [("Speeds", "Crossover speed"), ("Sleeves", "Asset-class sleeve")]:
+        w.write(r, 0, f"Benchmark vs {label}", F["sub"])
+        df = cal[name]
+        for j, h in enumerate([label, "NNLS beta", "Share", "Corr vs benchmark"]):
+            w.write(r + 1, j, h, F["hdr"])
+        for i in range(len(df)):
+            w.write(r + 2 + i, 0, df.iloc[i, 0], F["base"])
+            w.write(r + 2 + i, 1, _clean(df.iloc[i, 1]), F["num"])
+            w.write(r + 2 + i, 2, _clean(df.iloc[i, 2]), F["pct"])
+            w.write(r + 2 + i, 3, _clean(df.iloc[i, 3]), F["num"])
+        rr = r + 2 + len(df)
+        is_r2, oos_r2 = cal[name + "_r2"]
+        w.write(rr, 0, "R-squared in-sample", F["base"]); w.write(rr, 1, _clean(is_r2), F["num"])
+        w.write(rr + 1, 0, "R-squared out-of-sample", F["base"]); w.write(rr + 1, 1, _clean(oos_r2), F["num"])
+        r = rr + 4
+    w.set_column(0, 0, 30); w.set_column(1, 3, 16)
+
+    # ------------------------------------------------------------------ Parameters
+    w = ws["Parameters"]
+    w.write(0, 0, "Model parameters used in this run", F["title"])
+    w.write(1, 0, "Blue = inputs. Editing them here does NOT re-run the model: put overrides in a 'Params' sheet "
+                  "(Parameter | Value) in the input file, or edit DEFAULT_PARAMS in cta_model.py, then re-run.", F["note"])
+    w.set_row(1, 30)
+    w.write(3, 0, "Parameter", F["hdr"]); w.write(3, 1, "Value", F["hdr"])
+    for i, (k_, v) in enumerate(p.items()):
+        w.write(4 + i, 0, k_, F["base"])
+        w.write(4 + i, 1, _clean(v), F["inval"])
+    M0 = 4
+    mcols = ["Instrument", "AssetClass", "Type", "CostBps", "HardCap", "SpreadDuration", "First date", "Last date"]
+    for j, h in enumerate(mcols):
+        w.write(M0 - 1, 3 + j, h, F["hdr"])
+    raw = res["raw"]
+    for i, c in enumerate(cols):
+        w.write(M0 + i, 3, c, F["base"])
+        for j, h in enumerate(mcols[1:6]):
+            w.write(M0 + i, 4 + j, _clean(meta.loc[c, h]), F["inval"])
+        fv, lv = raw[c].first_valid_index(), raw[c].last_valid_index()
+        if fv is not None:
+            w.write_datetime(M0 + i, 9, fv.to_pydatetime(), F["date"])
+            w.write_datetime(M0 + i, 10, lv.to_pydatetime(), F["date"])
+    w.set_column(0, 0, 24); w.set_column(1, 1, 12); w.set_column(3, 3, 30); w.set_column(4, 10, 12)
+
+    # ------------------------------------------------------------------ Backtest
+    bt_cells = _backtest(ws["Backtest"], F, res, tot, sl, bl, perf_last, gross_col_W, r0, rl, line_chart, wb, colors)
+
+    # ------------------------------------------------------------------ Summary
+    w = ws["Summary"]
+    w.set_column(0, 0, 34); w.set_column(1, 4, 14)
+    w.write(0, 0, "Multi-asset CTA model (Signal 5, corrected) vs " + bench_name, F["title"])
+    w.write(1, 0, f"Positions as of {res['asof'].date()} | data {raw.index[0].date()} to {raw.index[-1].date()} | "
+                  f"{ncols} instruments | model live from {start.date()}", F["note"])
+    w.write(3, 0, "Tracking statistics", F["sub"])
+    for j, h in enumerate(["Statistic", "Full", "In-sample", "Out-of-sample"]):
+        w.write(4, j, h, F["hdr"])
+    pick = ["Strategy ann. return", f"{bench_name} ann. return", "Strategy ann. vol", "Strategy Sharpe (no rf)",
+            f"{bench_name} Sharpe (no rf)", "Correlation (weekly)", "R-squared", f"Beta ({bench_name} on strategy)",
+            "Tracking error (ann.)", "Strategy max drawdown"]
+    for i, lab in enumerate(pick):
+        w.write(5 + i, 0, lab, F["base"])
+        fmt = F["linknum"] if any(s in lab for s in ["Sharpe", "Correlation", "R-squared", "Beta"]) else F["link"]
+        for j, nm in enumerate(["Full", "In-sample", "Out-of-sample"]):
+            w.write_formula(5 + i, 1 + j, f"='Index comparison'!{stat_cell[(lab, nm)]}", fmt)
+    r = 5 + len(pick) + 1
+    w.write(r, 0, "Current positioning by asset class", F["sub"])
+    for j, h in enumerate(["Asset class", "Net weight", "Gross weight", "Risk share", "Avg signal"]):
+        w.write(r + 1, j, h, F["hdr"])
+    for i, a in enumerate(ASSET_CLASSES):
+        rr = r + 2 + i
+        w.write(rr, 0, a, F["base"])
+        sr = snap_cls_rows[a]
+        w.write_formula(rr, 1, f"=Snapshot!B{sr}", F["link"])
+        w.write_formula(rr, 2, f"=Snapshot!C{sr}", F["link"])
+        w.write_formula(rr, 3, f"=Snapshot!D{sr}", F["link"])
+        w.write_formula(rr, 4, f"=Snapshot!E{sr}", F["linknum"])
+    r = r + 2 + len(ASSET_CLASSES) + 1
+    w.write(r, 0, "Latest portfolio scaler k", F["base"])
+    w.write_formula(r, 1, f"=Leverage!B{rl+1}", F["linkx"])
+    w.write(r + 1, 0, "Latest gross leverage", F["base"])
+    w.write_formula(r + 1, 1, f"=Weights!{cn(gross_col_W)}{rl+1}", F["linkx"])
+    w.write(r + 2, 0, "Latest # caps (C_t) binding", F["base"])
+    w.write_formula(r + 2, 1, f"=Leverage!E{rl+1}", F["linknum"])
+    r += 4
+    w.write(r, 0, "Calibration (NNLS, in-sample)", F["sub"])
+    cs = cal["Speeds"]
+    w.write(r + 1, 0, "Implied speed mix: " + ", ".join(f"{f} {s:.0%}" for f, s in zip(cs["Factor"], cs["Share"])), F["base"])
+    cl = cal["Sleeves"]
+    w.write(r + 2, 0, "Implied asset-class mix: " + ", ".join(f"{f} {s:.0%}" for f, s in zip(cl["Factor"], cl["Share"])), F["base"])
+    r += 4
+    notes = [
+        "How to read: Weights / Leverage / Risk / Signals are weekly snapshots (last business day of each week); Performance is daily.",
+        "Strategy returns are net of costs. Vol matching to the benchmark uses trailing 52w vols lagged 1 week (no look-ahead).",
+        "Back-adjusted futures returns are approximated as dP/|P(t-1)|; CDX returns = -dSpread x spread duration + carry (long credit = sell protection).",
+        "FX: a rising price = long the quoted currency vs USD (as for CME FX futures). Check the orientation of your FX series.",
+        "Signal normalisation uses the vol of daily price changes; the Baz et al. paper and the GitHub notebook use the std of the price level.",
+    ]
+    w.write(r, 0, "Notes", F["sub"])
+    for i, ntext in enumerate(notes):
+        w.merge_range(r + 1 + i, 0, r + 1 + i, 4, ntext, F["note"])
+        w.set_row(r + 1 + i, 28)
+    # charts
+    w.insert_chart(3, 6, line_chart("Cumulative performance vs " + bench_name + " (weekly, vol-matched)", [
+        {"name": "Strategy", "categories": dref, "values": f"='Index comparison'!$G${xr(0)}:$G${xr(m-1)}", "line": {"color": "#1F3864", "width": 1.5}},
+        {"name": bench_name, "categories": dref, "values": f"='Index comparison'!$H${xr(0)}:$H${xr(m-1)}", "line": {"color": "#C00000", "width": 1.5}},
+    ], y_fmt="0", size=(680, 300)))
+    w.insert_chart(19, 6, line_chart("Net weight by asset class (% NAV)", [
+        {"name": a, "categories": dW, "values": wref(cls_cols[a][0]), "line": {"color": colors[a]}} for a in cls_cols],
+        y_fmt="0%", size=(680, 300)))
+    dL = f"=Leverage!$A${r0+1}:$A${rl+1}"
+    w.insert_chart(35, 6, line_chart("Gross leverage and portfolio scaler k", [
+        {"name": "Gross leverage", "categories": dL, "values": f"=Leverage!$D${r0+1}:$D${rl+1}", "line": {"color": "#1F3864"}},
+        {"name": "Portfolio scaler k", "categories": dL, "values": f"=Leverage!$B${r0+1}:$B${rl+1}", "line": {"color": "#ED7D31"}},
+    ], y_fmt="0.0", size=(680, 300)))
+    dR = f"='Risk contribution'!$A${r0+1}:$A${rl+1}"
+    w.insert_chart(51, 6, line_chart("Share of portfolio risk by asset class", [
+        {"name": a, "categories": dR, "values": f"='Risk contribution'!${cn(rc_cls_col[a])}${r0+1}:${cn(rc_cls_col[a])}${rl+1}",
+         "fill": {"color": colors[a]}, "line": {"none": True}} for a in ASSET_CLASSES], y_fmt="0%", kind="area", subtype="stacked", size=(680, 300)))
+    w.activate()
+    wb.close()
+
+
+# ======================================================================================================
+# Backtest sheet
+# ======================================================================================================
+STRESS_PERIODS = [
+    ("GFC", "2008-01-01", "2009-03-31"),
+    ("Euro crisis / US downgrade", "2011-07-01", "2011-12-31"),
+    ("Taper tantrum", "2013-05-01", "2013-09-30"),
+    ("Oil collapse / USD rally", "2014-07-01", "2015-03-31"),
+    ("China devaluation", "2015-08-01", "2015-09-30"),
+    ("Volmageddon", "2018-01-26", "2018-03-31"),
+    ("Q4 2018 sell-off", "2018-10-01", "2018-12-31"),
+    ("Covid crash", "2020-02-19", "2020-03-31"),
+    ("2022 inflation / rate hikes", "2022-01-01", "2022-12-31"),
+    ("SVB / regional banks", "2023-03-01", "2023-03-31"),
+    ("Tariff shock", "2025-04-01", "2025-04-30"),
+]
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def _dd_stats(ret):
+    nav = (1 + ret.fillna(0)).cumprod()
+    dd = nav / nav.cummax() - 1
+    under = (dd < 0).astype(int).values
+    longest, cur = 0, 0
+    for u in under:
+        cur = cur + 1 if u else 0
+        longest = max(longest, cur)
+    return dd.min(), longest
+
+
+def _backtest(w, F, res, tot, sl, bl, perf_last, gross_col_W, r0, rl, line_chart, wb, colors):
+    bench_name = res["bench_name"]
+    port, p = res["port"], res["p"]
+    start = tot.index[0]
+    bret = bl.pct_change()
+    series = {"Total": tot, **{a: sl[a] for a in ASSET_CLASSES}, bench_name: bret}
+    pcol = {"Total": "B", "Equity": "C", "FI": "D", "FX": "E", "Commo": "F", "CDX": "G", bench_name: "M"}
+    names = list(series)
+    a_, b_ = 3, perf_last  # daily rows used for stats (skip first row: no benchmark return)
+    w.set_column(0, 0, 32)
+    w.set_column(1, 8, 12)
+    w.write(0, 0, "Backtest statistics (daily returns, net of transaction costs, not vol-matched)", F["title"])
+    w.write(1, 0, f"Period {tot.index[1].date()} to {tot.index[-1].date()}. Sleeve figures are each asset class's contribution to "
+                  "portfolio return (in % of total NAV). Sharpe ratios exclude the risk-free rate. Green = formula linked to "
+                  "another sheet; black values marked (Py) are computed in Python.", F["note"])
+    w.set_row(1, 30)
+
+    # ---- monthly returns long table (values) at column R
+    MC = 17
+    mret = {}
+    for nm, s in series.items():
+        if nm == bench_name:
+            lv = bl.groupby(bl.index.to_period("M")).last()
+            m_ = lv.pct_change()
+            m_.iloc[0] = lv.iloc[0] / bl.iloc[0] - 1 if pd.notna(bl.iloc[0]) else np.nan
+        else:
+            m_ = (1 + s.fillna(0)).groupby(s.index.to_period("M")).prod() - 1
+        mret[nm] = m_
+    M = pd.DataFrame(mret)
+    w.write(2, MC, "Monthly returns (all series)", F["sub"])
+    w.write(3, MC, "Month", F["hdr"])
+    for j, nm in enumerate(names):
+        w.write(3, MC + 1 + j, nm, F["hdr"])
+    for i, (per, row) in enumerate(M.iterrows()):
+        w.write_datetime(4 + i, MC, per.to_timestamp(how="end").normalize().to_pydatetime(), F["date"])
+        w.write_row(4 + i, MC + 1, [_clean(v) for v in row.values], F["pct2"])
+    m_a, m_b = 5, 4 + len(M)
+    mcol = {nm: cn(MC + 1 + j) for j, nm in enumerate(names)}
+    w.set_column(MC, MC + len(names), 11)
+
+    # ---- statistics table
+    w.write(3, 0, "Performance statistics", F["sub"])
+    w.write(4, 0, "Statistic", F["hdr"])
+    for j, nm in enumerate(names):
+        w.write(4, 1 + j, nm, F["hdr"])
+    dd = {nm: _dd_stats(s.loc[s.first_valid_index():]) for nm, s in series.items()}
+
+    def rng(nm):
+        c = pcol[nm]
+        return f"Performance!${c}${a_}:${c}${b_}"
+
+    def mr(nm):
+        c = mcol[nm]
+        return f"${c}${m_a}:${c}${m_b}"
+    br = rng(bench_name)
+    rows = [
+        ("Ann. return (arithmetic)", lambda nm: f"=AVERAGE({rng(nm)})*252", F["pct"]),
+        ("CAGR (from monthly returns)", lambda nm: f"=EXP(SUMPRODUCT(LN(1+{mr(nm)}))*12/COUNT({mr(nm)}))-1", F["pct"]),
+        ("Ann. volatility", lambda nm: f"=STDEV({rng(nm)})*SQRT(252)", F["pct"]),
+        ("Sharpe ratio", lambda nm: f"=AVERAGE({rng(nm)})/STDEV({rng(nm)})*SQRT(252)", F["num"]),
+        ("Sortino ratio", lambda nm: f"=AVERAGE({rng(nm)})*252/(SQRT(SUMPRODUCT(--({rng(nm)}<0),{rng(nm)},{rng(nm)})/COUNT({rng(nm)}))*SQRT(252))", F["num"]),
+        ("Max drawdown (Py)", lambda nm: dd[nm][0], F["pct"]),
+        ("Calmar ratio (CAGR / |max DD|)", None, F["num"]),
+        ("Longest drawdown, trading days (Py)", lambda nm: dd[nm][1], F["int"]),
+        ("Skewness (daily)", lambda nm: f"=SKEW({rng(nm)})", F["num"]),
+        ("Excess kurtosis (daily)", lambda nm: f"=KURT({rng(nm)})", F["num"]),
+        ("% positive days", lambda nm: f"=COUNTIF({rng(nm)},\">0\")/COUNT({rng(nm)})", F["pct"]),
+        ("Best day", lambda nm: f"=MAX({rng(nm)})", F["pct2"]),
+        ("Worst day", lambda nm: f"=MIN({rng(nm)})", F["pct2"]),
+        ("% positive months", lambda nm: f"=COUNTIF({mr(nm)},\">0\")/COUNT({mr(nm)})", F["pct"]),
+        ("Best month", lambda nm: f"=MAX({mr(nm)})", F["pct2"]),
+        ("Worst month", lambda nm: f"=MIN({mr(nm)})", F["pct2"]),
+        ("Correlation with benchmark (monthly)", lambda nm: f"=CORREL({mr(nm)},{mr(bench_name)})", F["num"]),
+        ("Correlation with Total (monthly)", lambda nm: f"=CORREL({mr(nm)},{mr('Total')})", F["num"]),
+    ]
+    cells = {}
+    for i, (lab, fn, fmt) in enumerate(rows):
+        r = 5 + i
+        w.write(r, 0, lab, F["base"])
+        for j, nm in enumerate(names):
+            if fn is None:
+                cagr = cells[("CAGR (from monthly returns)", nm)]
+                mdd = cells[("Max drawdown (Py)", nm)]
+                w.write_formula(r, 1 + j, f"=IFERROR({cagr}/ABS({mdd}),\"\")", fmt)
+            else:
+                v = fn(nm)
+                if isinstance(v, str):
+                    w.write_formula(r, 1 + j, v, fmt)
+                else:
+                    w.write(r, 1 + j, _clean(v), fmt)
+            cells[(lab, nm)] = rc(r, 1 + j)
+    end_stats = 5 + len(rows)
+
+    # ---- trading & risk block
+    r = end_stats + 1
+    w.write(r, 0, "Trading and risk", F["sub"])
+    w.write(r + 1, 0, "Metric", F["hdr"]); w.write(r + 1, 1, "Value", F["hdr"])
+    pnl = port["pnl"].loc[start:]
+    posl = port["pos"].shift(1).loc[start:]
+    long_pnl = pnl.where(posl > 0, 0).sum().sum()
+    short_pnl = pnl.where(posl < 0, 0).sum().sum()
+    turnover = port["trades"].loc[start:].sum(axis=1).mean() * 252
+    items = [
+        ("Target portfolio vol (input)", p["port_vol_target"], F["pct"], False),
+        ("Realised vol", f"=STDEV(Performance!$B${a_}:$B${b_})*SQRT(252)", F["pct"], True),
+        ("Average gross leverage (weekly)", f"=AVERAGE(Weights!${cn(gross_col_W)}${r0+1}:${cn(gross_col_W)}${rl+1})", F["x"], True),
+        ("Average portfolio scaler k", f"=AVERAGE(Leverage!$B${r0+1}:$B${rl+1})", F["x"], True),
+        ("Average # instruments with cap C_t binding", f"=AVERAGE(Leverage!$E${r0+1}:$E${rl+1})", F["num"], True),
+        ("Annual turnover, x NAV (Py)", turnover, F["x"], False),
+        ("Annual cost drag", f"=AVERAGE(Performance!$H${a_}:$H${b_})*252", F["pct2"], True),
+        ("Gross P&L from long positions, cumulative (Py)", long_pnl, F["pct"], False),
+        ("Gross P&L from short positions, cumulative (Py)", short_pnl, F["pct"], False),
+    ]
+    for i, (lab, v, fmt, is_f) in enumerate(items):
+        rr = r + 2 + i
+        w.write(rr, 0, lab, F["base"])
+        if is_f:
+            w.write_formula(rr, 1, v, fmt)
+        else:
+            w.write(rr, 1, _clean(v), fmt)
+    r = r + 2 + len(items) + 1
+
+    # ---- calendar-year returns
+    w.write(r, 0, "Calendar-year returns", F["sub"])
+    hdr = ["Year"] + names + ["Total minus benchmark"]
+    for j, h in enumerate(hdr):
+        w.write(r + 1, j, h, F["hdr"])
+    Y = (1 + M.fillna(0)).groupby(M.index.year).prod() - 1
+    Y[M.groupby(M.index.year).count() == 0] = np.nan
+    y0 = r + 2
+    for i, (yr, row) in enumerate(Y.iterrows()):
+        rr = y0 + i
+        lab = f"{yr} (partial)" if (i == 0 and tot.index[0].month > 1) or (i == len(Y) - 1 and tot.index[-1].month < 12) else str(yr)
+        w.write(rr, 0, lab, F["base"])
+        w.write_row(rr, 1, [_clean(v) for v in row.values], F["pct"])
+        w.write_formula(rr, len(hdr) - 1, f"=IF(ISNUMBER({cn(len(names))}{rr+1}),B{rr+1}-{cn(len(names))}{rr+1},\"\")", F["pct"])
+    y1 = y0 + len(Y) - 1
+    w.conditional_format(y0, 1, y1, len(names), {"type": "3_color_scale", "min_color": "#F8696B", "mid_type": "num", "mid_value": 0,
+                                                 "mid_color": "#FFFFFF", "max_color": "#63BE7B"})
+    r = y1 + 2
+
+    # ---- monthly heatmap (Total)
+    w.write(r, 0, "Monthly returns heatmap: Total portfolio", F["sub"])
+    for j, h in enumerate(["Year"] + MONTHS + ["Year"]):
+        w.write(r + 1, j, h, F["hdr"])
+    h0 = r + 2
+    years = sorted(set(M.index.year))
+    for i, yr in enumerate(years):
+        rr = h0 + i
+        w.write(rr, 0, str(yr), F["base"])
+        for mth in range(1, 13):
+            key = pd.Period(year=yr, month=mth, freq="M")
+            v = M["Total"].get(key, np.nan)
+            w.write(rr, mth, _clean(v), F["pct"])
+        w.write(rr, 13, _clean(Y.loc[yr, "Total"]), F["pct"])
+    w.conditional_format(h0, 1, h0 + len(years) - 1, 12, {"type": "3_color_scale", "min_color": "#F8696B", "mid_type": "num",
+                                                          "mid_value": 0, "mid_color": "#FFFFFF", "max_color": "#63BE7B"})
+    w.set_column(9, 13, 8)
+    r = h0 + len(years) + 1
+
+    # ---- stress periods
+    w.write(r, 0, "Stress periods (cumulative return over the window)", F["sub"])
+    for j, h in enumerate(["Period", "Start", "End", "Total", bench_name, "Difference", "Best sleeve", "Worst sleeve"]):
+        w.write(r + 1, j, h, F["hdr"])
+    s0 = r + 2
+    k = 0
+    for lab, s_, e_ in STRESS_PERIODS:
+        s_, e_ = pd.Timestamp(s_), pd.Timestamp(e_)
+        if s_ < tot.index[0] or s_ > tot.index[-1]:
+            continue
+        win = tot.loc[s_:e_]
+        if len(win) < 3:
+            continue
+        rr = s0 + k
+        tr = (1 + win).prod() - 1
+        bw = bl.loc[:e_].dropna()
+        bs = bl.loc[:s_ - pd.Timedelta(days=1)].dropna()
+        br_ = bw.iloc[-1] / bs.iloc[-1] - 1 if len(bw) and len(bs) else np.nan
+        slr = (1 + sl.loc[s_:e_]).prod() - 1
+        w.write(rr, 0, lab, F["base"])
+        w.write_datetime(rr, 1, s_.to_pydatetime(), F["date"])
+        w.write_datetime(rr, 2, e_.to_pydatetime(), F["date"])
+        w.write(rr, 3, _clean(tr), F["pct"])
+        w.write(rr, 4, _clean(br_), F["pct"])
+        w.write_formula(rr, 5, f"=IF(ISNUMBER(E{rr+1}),D{rr+1}-E{rr+1},\"\")", F["pct"])
+        w.write(rr, 6, f"{slr.idxmax()} ({slr.max():+.1%})", F["base"])
+        w.write(rr, 7, f"{slr.idxmin()} ({slr.min():+.1%})", F["base"])
+        k += 1
+    w.conditional_format(s0, 3, s0 + max(k, 1) - 1, 5, {"type": "3_color_scale", "min_color": "#F8696B", "mid_type": "num",
+                                                        "mid_value": 0, "mid_color": "#FFFFFF", "max_color": "#63BE7B"})
+    w.set_column(6, 7, 18)
+
+    # ---- charts
+    d = f"=Performance!$A${a_}:$A${b_}"
+    w.insert_chart(3, 9, line_chart("Drawdown: strategy vs " + bench_name, [
+        {"name": "Strategy", "categories": d, "values": f"=Performance!$K${a_}:$K${b_}", "line": {"color": "#1F3864"}},
+        {"name": bench_name, "categories": d, "values": f"=Performance!$Q${a_}:$Q${b_}", "line": {"color": "#C00000"}},
+    ], y_fmt="0%", size=(640, 300)))
+    w.insert_chart(19, 9, line_chart("Rolling 1-year Sharpe ratio", [
+        {"name": "Strategy", "categories": d, "values": f"=Performance!$N${a_}:$N${b_}", "line": {"color": "#1F3864"}},
+        {"name": bench_name, "categories": d, "values": f"=Performance!$O${a_}:$O${b_}", "line": {"color": "#C00000"}},
+    ], y_fmt="0.0", size=(640, 300)))
+    ch = wb.add_chart({"type": "column"})
+    for nm, colr in [("Total", "#1F3864"), (bench_name, "#C00000")]:
+        c = names.index(nm) + 1
+        ch.add_series({"name": nm, "categories": f"=Backtest!$A${y0+1}:$A${y1+1}",
+                       "values": f"=Backtest!${cn(c)}${y0+1}:${cn(c)}${y1+1}", "fill": {"color": colr}, "gap": 80})
+    ch.set_title({"name": "Calendar-year returns (not vol-matched)", "name_font": {"name": "Arial", "size": 11, "bold": True}})
+    ch.set_y_axis({"num_format": "0%", "num_font": {"name": "Arial", "size": 8}, "major_gridlines": {"visible": True, "line": {"color": "#E0E0E0"}}})
+    ch.set_x_axis({"num_font": {"name": "Arial", "size": 8, "rotation": -45}, "label_position": "low"})
+    ch.set_legend({"position": "bottom", "font": {"name": "Arial", "size": 8}})
+    ch.set_size({"width": 640, "height": 300})
+    ch.set_chartarea({"border": {"none": True}})
+    w.insert_chart(35, 9, ch)
+    w.freeze_panes(5, 1)
+    return cells
