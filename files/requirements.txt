@@ -1,0 +1,7 @@
+# Time-series framework - Python packages
+pandas
+numpy
+openpyxl      # read/write Excel (config, sources, reports)
+pyarrow       # Parquet storage
+reportlab     # PDF report
+pywin32       # Outlook (Windows only)
